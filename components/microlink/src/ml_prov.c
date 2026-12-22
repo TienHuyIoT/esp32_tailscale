@@ -290,6 +290,12 @@ esp_err_t ml_prov_start(const ml_prov_config_t *cfg)
         goto fail;
     }
 
+    /* Captive-portal redirect for unknown GETs (phone probes). Non-fatal: the
+     * setup page is still reachable at http://192.168.4.1/ without it. */
+    if (ml_config_httpd_register_catchall(s_prov.httpd_ctx) != ESP_OK) {
+        ESP_LOGW(TAG, "captive-portal catch-all not registered");
+    }
+
     /* Captive-portal DNS responder (non-fatal if it fails) */
     s_prov.dns_run = true;
     s_prov.dns_running = true;

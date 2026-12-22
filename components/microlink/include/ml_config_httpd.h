@@ -121,6 +121,16 @@ typedef struct ml_config_ctx ml_config_ctx_t;
 ml_config_ctx_t *ml_config_httpd_init(void);
 
 /**
+ * @brief Register the captive-portal catch-all route (setup mode only)
+ *
+ * Fork-local extension for the SoftAP setup mode (ml_prov.c). Registered after
+ * ml_config_httpd_start(ctx, NULL) and before any other module adds routes:
+ * esp_http_server matches handlers in registration order, so a wildcard added
+ * earlier would shadow every handler registered later.
+ */
+esp_err_t ml_config_httpd_register_catchall(ml_config_ctx_t *ctx);
+
+/**
  * @brief Get the underlying esp_http_server instance (port 80)
  *
  * Fork-local extension: lets sibling modules (examples/pc_control) register
@@ -255,6 +265,7 @@ typedef struct __attribute__((packed)) {
 
 static inline ml_config_ctx_t *ml_config_httpd_init(void) { return NULL; }
 static inline struct httpd_data *ml_config_httpd_get_handle(ml_config_ctx_t *ctx) { (void)ctx; return NULL; }
+static inline esp_err_t ml_config_httpd_register_catchall(ml_config_ctx_t *ctx) { (void)ctx; return ESP_ERR_NOT_SUPPORTED; }
 static inline int ml_config_httpd_start(ml_config_ctx_t *ctx, void *ml) { (void)ctx; (void)ml; return 0; }
 static inline void ml_config_httpd_stop(ml_config_ctx_t *ctx) { (void)ctx; }
 static inline void ml_config_httpd_deinit(ml_config_ctx_t *ctx) { (void)ctx; }

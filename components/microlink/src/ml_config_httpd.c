@@ -652,6 +652,16 @@ static bool basic_auth_ok(httpd_req_t *req) {
  * a cross-site page cannot send without a CORS preflight), NULL for reads. */
 static bool http_guard_ct(httpd_req_t *req, const char *required_ct) {
     const ml_config_ctx_t *ctx = (const ml_config_ctx_t *)req->user_ctx;
+    if (!ctx) return false;
+    if (!ctx->ml) {
+        /* Setup mode (SoftAP provisioning): there is no tailnet address to
+         * authenticate against, and the setup UI is deliberately
+         * unauthenticated (see ML_PROV_AP_PASSWORD). The page only runs while
+         * the setup AP is up. */
+        httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        return true;
+    }
     uint32_t local_ip;
     if (!local_addr_allowed(req, ctx->ml, &local_ip)) {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not available on this interface");
@@ -784,6 +794,26 @@ static esp_err_t handler_status(httpd_req_t *req) {
     cJSON_AddBoolToObject(json, "filter_enabled", ctx->filter_enabled);
 
     cJSON_AddStringToObject(json, "connection", active_connection());
+
+    /* Provisioning mode (soft AP, no MicroLink instance) reports no VPN; the
+     * config page uses this to show the setup banner. */
+    cJSON_AddStringToObject(json, "mode", ml ? "vpn" : "provisioning");
+
+    /* LAN IP - the WiFi station address when it has one, else the setup-AP
+     * address (192.168.4.1 while in provisioning mode), so the UI can show how
+     * to reach the device on the LAN. */
+    char lan_buf[16] = "";
+    esp_netif_ip_info_t ip_info;
+    esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta_netif && esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+        esp_ip4addr_ntoa(&ip_info.ip, lan_buf, sizeof(lan_buf));
+    } else {
+        esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+        if (ap_netif && esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+            esp_ip4addr_ntoa(&ip_info.ip, lan_buf, sizeof(lan_buf));
+        }
+    }
+    cJSON_AddStringToObject(json, "wifi_ip", lan_buf);
 
     return send_json(req, json);
 }
@@ -1610,7 +1640,7 @@ static esp_err_t handler_dispatch(httpd_req_t *req) {
     esp_err_t (*real)(httpd_req_t *) = (esp_err_t (*)(httpd_req_t *))req->user_ctx;
     xSemaphoreTake(s_attach_lock, portMAX_DELAY);
     ml_config_ctx_t *ctx = s_attached;
-    if (!ctx || !ctx->ml) {
+    if (!ctx) {
         xSemaphoreGive(s_attach_lock);
         /* Without MicroLink there is no tailnet address, so only a LAN
          * address (ALLOW_LAN) can pass; everyone else gets the same 403
@@ -1625,15 +1655,131 @@ static esp_err_t handler_dispatch(httpd_req_t *req) {
         httpd_resp_sendstr(req, "MicroLink is not running");
         return ESP_OK;
     }
+    /* ctx->ml == NULL is setup mode (SoftAP provisioning): the server serves
+     * the config UI on the setup AP without a tailnet. Every handler guards on
+     * ml itself, and http_guard skips authentication in this mode. */
     req->user_ctx = ctx;  /* per-request field; the handlers read the context from it */
     esp_err_t ret = real(req);
     xSemaphoreGive(s_attach_lock);
     return ret;
 }
 
+/* GET /api/wifi/scan - scan nearby APs (setup-mode WiFi picker).
+ * Blocking scan (~1-2s). While connected, scanning briefly hops channels and
+ * may blip the WiFi link - acceptable for an on-demand config action. */
+static esp_err_t handler_wifi_scan(httpd_req_t *req) {
+    if (!http_guard(req, false)) return ESP_OK;
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) != ESP_OK) {
+        cJSON *json = cJSON_CreateObject();
+        if (!json) return ESP_FAIL;
+        cJSON_AddStringToObject(json, "error", "WiFi not initialized");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return send_json(req, json);
+    }
+
+    wifi_scan_config_t scan_cfg = { 0 };
+    scan_cfg.show_hidden = false;
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        cJSON *json = cJSON_CreateObject();
+        if (!json) return ESP_FAIL;
+        cJSON_AddStringToObject(json, "error", "Scan failed");
+        cJSON_AddStringToObject(json, "detail", esp_err_to_name(err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return send_json(req, json);
+    }
+
+    /* Fetch results - this call consumes the driver's scan list either way */
+    const uint16_t max_recs = 32;
+    uint16_t n = 0;
+    wifi_ap_record_t *recs = malloc((size_t)max_recs * sizeof(wifi_ap_record_t));
+    if (recs) {
+        n = max_recs;
+        if (esp_wifi_scan_get_ap_records(&n, recs) != ESP_OK) n = 0;
+    } else {
+        /* Still drain the driver's list so its memory is freed */
+        wifi_ap_record_t drain[4];
+        uint16_t dn = 4;
+        esp_wifi_scan_get_ap_records(&dn, drain);
+    }
+
+    cJSON *json = cJSON_CreateObject();
+    if (!json) {
+        free(recs);
+        return ESP_FAIL;
+    }
+    cJSON *arr = cJSON_AddArrayToObject(json, "networks");
+
+    if (arr && recs) {
+        /* Sort strongest-first (insertion sort, n <= 32) */
+        for (int i = 1; i < (int)n; i++) {
+            wifi_ap_record_t key = recs[i];
+            int j = i - 1;
+            while (j >= 0 && recs[j].rssi < key.rssi) {
+                recs[j + 1] = recs[j];
+                j--;
+            }
+            recs[j + 1] = key;
+        }
+
+        /* Emit at most 16 unique SSIDs (first occurrence = strongest) */
+        int emitted = 0;
+        for (int i = 0; i < (int)n && emitted < 16; i++) {
+            if (recs[i].ssid[0] == '\0') continue;
+            bool seen = false;
+            for (int j = 0; j < i; j++) {
+                if (strcmp((char *)recs[j].ssid, (char *)recs[i].ssid) == 0) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+
+            cJSON *item = cJSON_CreateObject();
+            if (!item) continue;
+            cJSON_AddStringToObject(item, "ssid", (char *)recs[i].ssid);
+            cJSON_AddNumberToObject(item, "rssi", recs[i].rssi);
+            cJSON_AddBoolToObject(item, "secure", recs[i].authmode != WIFI_AUTH_OPEN);
+            cJSON_AddItemToArray(arr, item);
+            emitted++;
+        }
+    }
+
+    free(recs);
+    return send_json(req, json);
+}
+
+/* Catch-all handler for setup mode: every unmatched GET (captive-portal
+ * probes like generate_204 / hotspot-detect.html) is redirected to the setup
+ * page so phones open it automatically. Registered ONLY in setup mode (see
+ * ml_config_httpd_register_catchall), because esp_http_server matches handlers
+ * in registration order and a wildcard registered earlier would shadow every
+ * handler added later (e.g. the pc_control routes). */
+static esp_err_t handler_catch_all(httpd_req_t *req) {
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_send(req, "MicroLink setup mode - open http://192.168.4.1/",
+                    HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+/* Setup mode: register the captive-portal catch-all. Must be called after
+ * ml_config_httpd_start() and before any other module adds routes. */
+esp_err_t ml_config_httpd_register_catchall(ml_config_ctx_t *ctx) {
+    if (!ctx || !s_httpd) return ESP_ERR_INVALID_STATE;
+    httpd_uri_t u = {
+        .uri = "/*",
+        .method = HTTP_GET,
+        .handler = handler_dispatch,
+        .user_ctx = (void *)handler_catch_all,
+    };
+    return httpd_register_uri_handler(s_httpd, &u);
+}
+
 static esp_err_t config_server_start_once(void) {
     if (s_httpd) return ESP_OK;
-
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
     /* 14 component routes + 21 from examples/pc_control (pc_api_start
@@ -1666,6 +1812,7 @@ static esp_err_t config_server_start_once(void) {
         { "/api/restart",       HTTP_POST,   handler_restart },
         { "/api/wifi",          HTTP_GET,    handler_get_wifi },
         { "/api/wifi",          HTTP_POST,   handler_post_wifi },
+        { "/api/wifi/scan",     HTTP_GET,    handler_wifi_scan },
         { "/ml/static/*",       HTTP_GET,    ml_ui_static_handler },
 #ifdef CONFIG_ML_CONFIG_HTTPD_OTA
         { "/api/ota",           HTTP_POST,   handler_ota },
