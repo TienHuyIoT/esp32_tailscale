@@ -129,6 +129,7 @@ echo "hi" | nc -u -w1 <device-vpn-ip> 9000     # basic_connect replies "ECHO: hi
 | `cellular_heartbeat` | 4G heartbeat / dead-man pattern between two peers. |
 | `failover_connect` | WiFi primary with cellular failover (`CONFIG_ML_ENABLE_NET_SWITCH`). |
 | `rebind_test` | `microlink_rebind()` when switching networks. Reads WiFi credentials from NVS (written by the config UI). |
+| `pc_control` | ESP32-S3 remote PC control: motherboard front-panel pulses, relay channels, USB HID login, embedded ISUI web UI + token-gated `/api/v1/*`. See [examples/pc_control/README.md](examples/pc_control/README.md). |
 
 ## Using MicroLink in your project
 
@@ -412,6 +413,46 @@ and lets you change the auth key, WiFi list, cellular settings, control host and
   CGNAT address. Browse to the IP address itself (`http://100.x.y.z/`): requests whose `Host` header is
   a host name are refused, which blocks DNS rebinding.
 - The **allowlist** is an access filter: peers not on it get no WireGuard tunnel to the device.
+- **Interface theme (ISUI)**: the page is the shared ISUI dark-glass theme (`ml_ui.c` +
+  `ml_ui_theme.h`), whose CSS/JS are served as long-lived cacheable assets under `/ml/static/`
+  (`theme.css`, `ui.js`, `space.js`), versioned by the firmware build id so every flash
+  automatically busts the browser cache. The `pc_control` example's `/pc` pages share the
+  same asset set and cache - switching pages re-downloads only the small HTML page. See
+  [docs/WEB_UI_PERFORMANCE.md](docs/WEB_UI_PERFORMANCE.md).
+- **LAN IP and mode**: `/api/status` reports `wifi_ip` (the WiFi station address, or the
+  setup-AP address `192.168.4.1` while in setup mode) and `mode` (`vpn` / `provisioning`),
+  so the monitor can show how to reach the device on the LAN.
+- **WiFi scan**: `/api/wifi/scan` lists the nearby APs (strongest first, up to 16 unique
+  SSIDs) for the WiFi picker in the settings page.
+
+## Setup mode (SoftAP provisioning)
+
+When the device cannot join any known WiFi network, it can fall back to a **setup AP**
+instead of hanging: it broadcasts a `MicroLink-Setup-xxxxxx` network at `192.168.4.1` and
+serves the same config web UI there. A captive-portal DNS responder answers every A query
+with the AP address, and unknown `GET`s are redirected to the setup page, so phones and
+laptops usually pop it up by themselves.
+
+1. Connect to the `MicroLink-Setup-xxxxxx` AP from a phone/laptop
+2. Open `http://192.168.4.1/` (usually opens by itself)
+3. Press **Scan**, pick your WiFi network, enter the password
+4. Press **Save & Restart** - the device reboots and joins the new network
+
+Enabled per project with `CONFIG_ML_PROV_ENABLE_SOFTAP=y` (requires
+`CONFIG_ML_ENABLE_CONFIG_HTTPD=y`); `examples/basic_connect` and `examples/pc_control` enable
+it. The application calls `ml_prov_start()` (see `include/ml_prov.h`): setup mode starts
+**immediately** when no WiFi network is configured at all (fresh device), or after a timeout
+(`ML_PROV_STA_TIMEOUT_S`, default 60 s) when the saved networks are unreachable. While in
+setup mode a slow background retry (once per minute) keeps trying the saved networks - if the
+old AP comes back, the device leaves setup mode and continues booting the VPN.
+
+The HTTP server runs in this mode **without a MicroLink instance**: the setup UI needs no
+login, `/api/status` reports `mode: "provisioning"`, and the normal tailnet-only/Basic-auth
+guard is skipped. After pulling a build with these options, delete the generated `sdkconfig`
+(or enable them in menuconfig) - new Kconfig options stay off in an existing sdkconfig.
+
+**Security note:** the setup web UI has no authentication - anyone on the setup AP can change
+settings. Set a password via `ML_PROV_AP_PASSWORD` for deployments in public places.
 
 ## Security
 
@@ -575,6 +616,27 @@ upstream and carries a small set of fork-only fixes and APIs on top.
 - **APIs and options**: `microlink_has_stored_credentials()`, `microlink_reap_orphans()`,
   `ML_CONFIG_HTTPD` (skip starting the config web server), `ML_PEER_UPDATE_QUEUE_DEPTH`, and
   `ML_HOSTINFO_OS` (default `"esp32"`; upstream reports `"linux"`).
+
+### Downstream additions (TienHuyIoT/esp32_tailscale)
+
+On top of the fork above, this tree carries work that is not upstream:
+
+- **ISUI web theme** - one dark-glass theme for every MicroLink page, shared through the
+  component: `ml_ui.c` / `ml_ui_theme.h` serve `theme.css`, `ui.js`, `space.js` as cacheable
+  `/ml/static/*` assets with a build-id cache buster, and `ml_ui_serve_page()` renders a page
+  from a title + markup + script. The component's own config page (`/`, ISUI markup in
+  `ml_config_html.h`) and the `pc_control` pages use the same assets. Notes:
+  [docs/WEB_UI_PERFORMANCE.md](docs/WEB_UI_PERFORMANCE.md).
+- **SoftAP setup mode** (`ml_prov.c`, `ML_PROV_*` Kconfig options): fallback setup AP with a
+  captive-portal DNS responder when no known WiFi can be reached. The HTTP server runs in this
+  mode without a MicroLink instance. See "Setup mode" above.
+- **`examples/pc_control`** - ESP32-S3 PC controller (front-panel pulses, relay channels, USB
+  HID login, admin login + API token, `/pc` pages). It registers its 21 routes on the config
+  server through `ml_config_httpd_get_handle()`, which is why the server's
+  `max_uri_handlers` is sized for both.
+- **Config-UI extras** the fork does not have: `/api/wifi/scan` (WiFi picker), `wifi_ip` and
+  `mode` in `/api/status`, and `ml_config_httpd_register_catchall()` for the captive-portal
+  redirect.
 
 [FORK_PRS.md](FORK_PRS.md) and [UPSTREAM_PRS.md](UPSTREAM_PRS.md) record where each change came
 from and what has been synced with upstream.
