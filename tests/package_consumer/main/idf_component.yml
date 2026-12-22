@@ -1,0 +1,5 @@
+# The archive made by `compote component pack`, unpacked under the name a
+# registry download gets (build-package/ is created by the CI job).
+dependencies:
+  fugo101/microlink:
+    path: ../../../build-package/fugo101__microlink

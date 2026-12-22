@@ -1,19 +1,19 @@
-# AGENTS.md
+# CLAUDE.md
 
-This file provides guidance to Agents Code when working with code in this repository.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Build & Flash
 
 ```bash
 # Source ESP-IDF first (required every session)
-. 'C:\Espressif\tools\Microsoft.v6.1.PowerShell_profile.ps1'
+source ~/esp/esp-idf/export.sh
 
 # Build an example
 cd examples/basic_connect   # or: cellular_connect, cellular_heartbeat, failover_connect, rebind_test
 idf.py build
 
 # Flash + monitor
-idf.py -p COM9 flash monitor
+idf.py -p /dev/ttyACM0 flash monitor
 
 # Clean build (required after pin/config changes)
 idf.py fullclean && idf.py build
@@ -33,13 +33,6 @@ cp sdkconfig.credentials.example sdkconfig.credentials
 ```
 
 Or set via `idf.py menuconfig` → MicroLink V2 → Credentials.
-
-Each example's `CMakeLists.txt` adds `sdkconfig.credentials` to
-`SDKCONFIG_DEFAULTS` automatically when the file exists, so the values are
-applied on the next sdkconfig generation (the first build picks them up). If
-`sdkconfig` already exists, its values win over defaults files — delete it to
-regenerate, or use menuconfig. Explicit override (CI-style):
-`idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.credentials" build`.
 
 ## Architecture
 
@@ -64,7 +57,6 @@ components/microlink/
     ml_cellular.h         — Cellular modem (PPP + AT socket bridge)
     ml_net_switch.h       — WiFi/cellular failover state machine
     ml_config_httpd.h     — HTTP config server (ifdef-gated)
-    ml_prov.h             — SoftAP setup mode API (ifdef-gated)
   src/
     microlink.c           — Init, start, stop, destroy, callbacks, rebind
     ml_coord.c            — Tailscale control plane (ts2021, HTTP/2, MapResponse)
@@ -79,13 +71,15 @@ components/microlink/
     ml_at_socket.c        — AT command socket bridge (slow path)
     ml_net_switch.c       — WiFi/cellular switching, health monitoring, rebind
     ml_config_httpd.c     — Web UI + REST API
-    ml_prov.c             — SoftAP setup mode (provisioning fallback + captive portal)
     ml_zerocopy.c         — Zero-copy WG receive via raw lwIP PCB
-    nacl_box.c / x25519.c — Crypto primitives
-  components/wireguard_lwip/
-    src/wireguard.c       — WireGuard protocol state machine
-    src/wireguardif.c     — lwIP netif integration
-    src/crypto/           — ChaCha20-Poly1305, BLAKE2s, X25519
+    ml_wg_ts_nvs.c        — WG handshake timestamps in NVS (fork-only, ML_WG_TS_PERSIST)
+    ml_filter.c / ml_routes.c / ml_nat66.c — tailnet ACLs, subnet routes, IPv6 exit node
+    ml_ota.c / ml_stun.c / ml_coord_tls.c — OTA over the tailnet, STUN, control-plane TLS
+    nacl_box.c            — DISCO crypto_box (X25519 etc. come from wireguard_lwip)
+components/wireguard_lwip/   — git submodule: fugo101/wireguard-lwip (separate component)
+  src/wireguard.c         — WireGuard protocol state machine
+  src/wireguardif.c       — lwIP netif integration
+  src/crypto/             — ChaCha20-Poly1305, BLAKE2s, X25519
 ```
 
 ### Key Design Decisions
@@ -94,9 +88,9 @@ components/microlink/
 
 **Cellular data path**: PPP is strongly preferred — gives real lwIP sockets, direct UDP, NAT traversal. AT socket bridge is automatic fallback when PPP auth fails. PPP throughput ~6.5 KB/s vs ~0.45 KB/s for AT bridge.
 
-**PSRAM usage**: A single H2 receive buffer (512KB default) is allocated from PSRAM during coordination, then freed. It serves double duty — HTTP/2 frames are received into it, then the extracted MapResponse JSON is compacted in place (no separate JSON buffer). At connect time the buffer is further clamped down to whatever's actually free in heap (min 64KB, never above the configured ceiling), so peak usage on a fragmented heap is often less than the configured size. Without PSRAM, reduce the ceiling via `CONFIG_ML_H2_BUFFER_SIZE_KB=64` (supports ~30 peers max).
+**PSRAM usage**: A single H2 receive buffer of `CONFIG_ML_H2_BUFFER_SIZE_KB` (512KB default) is allocated from PSRAM for the initial MapResponse fetch, then freed. It serves double duty — HTTP/2 frames are received into it, then the extracted MapResponse JSON is compacted in place (no separate JSON buffer). `CONFIG_ML_JSON_BUFFER_SIZE_KB` (512KB default) caps the size of a MapResponse accepted on the long-poll stream; that message buffer grows on demand up to the cap. Without PSRAM, reduce both, e.g. to 64 (supports ~30 peers max).
 
-**NVS namespaces**: `"microlink"` for keys (machine key, WG key, DISCO key), `"ml_peers"` for peer cache. `microlink_factory_reset()` erases both — must call before `microlink_init()`.
+**NVS namespaces**: `"microlink"` for keys (machine key, WG key, DISCO key), `"ml_peers"` for the peer cache (`"tbl"`) and saved WireGuard handshake timestamps (`"wgts1"`, `ml_wg_ts_nvs.c`). `microlink_factory_reset()` erases both namespaces — must call before `microlink_init()`.
 
 ## Required sdkconfig Settings
 
@@ -121,10 +115,6 @@ CONFIG_LWIP_IP4_REASSEMBLY=y
 
 # Stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
-
-# Setup mode (optional; enabled in examples/basic_connect)
-CONFIG_ML_PROV_ENABLE_SOFTAP=y
-CONFIG_ML_PROV_STA_TIMEOUT_S=60
 ```
 
 ## Testing
@@ -145,11 +135,6 @@ echo "ping" | nc -u <ESP32_VPN_IP> 9000 # UDP echo test
 - `CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY` does not exist in recent ESP-IDF — use `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` instead
 - WiFi power save must be disabled (`WIFI_PS_NONE`) for low-latency WireGuard traffic
 - Auth keys must be **reusable** for development (single-use keys expire after first registration)
-- New Kconfig options stay **off** in an existing generated `sdkconfig` — after pulling options like `ML_PROV_ENABLE_SOFTAP`, delete `sdkconfig` (regenerates from `sdkconfig.defaults`) or set them in `menuconfig`
-- `sdkconfig.credentials` is wired into sdkconfig generation by each example's CMakeLists (only when the file exists and `SDKCONFIG_DEFAULTS` is not already set) — existing `sdkconfig` values still win: delete `sdkconfig` after editing credentials, or use menuconfig
-- Setup mode owns port 80: call `ml_prov_stop()` before `microlink_start()`; the setup UI at `192.168.4.1` has no auth (set `ML_PROV_AP_PASSWORD` for public deployments)
-- Captive-portal webviews block JS dialogs (`confirm`/`alert` return false / no-op) — never gate actions like restart on them in `ml_config_html.h`; use inline two-step confirmation instead
-- `ml_config` NVS semantics: an existing-but-empty `wifi_list` key is authoritative — boot must not fall back to the `settings` blob (`wifi_ssid` there resurrects cleared networks); saving an empty list also clears the settings blob
 
 ## Agent skills
 

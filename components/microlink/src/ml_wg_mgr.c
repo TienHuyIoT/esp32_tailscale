@@ -13,9 +13,12 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_filter.h"
+#include "ml_nat66.h"
 #include "ml_config_httpd.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_rom_sys.h"
 #include "esp_netif.h"
 #include "lwip/sockets.h"
 #include "lwip/netif.h"
@@ -24,10 +27,24 @@
 #include "lwip/ip_addr.h"
 #include "lwip/ip.h"
 #include "lwip/tcpip.h"
+#include "lwip/mem.h"
+#if IP_NAPT
+#include "lwip/lwip_napt.h"
+#endif
+#include "arch/sys_arch.h" /* sys_thread_tcpip() - detects whether we're already on tcpip_thread */
 #include "nacl_box.h"
 #include "wireguardif.h"
 #include "wireguard.h"
+#include "wireguard-filter.h"
+
+/* wireguard_lwip sizes its peer table from its own Kconfig option
+ * (CONFIG_WIREGUARD_MAX_PEERS), which this component cannot default from
+ * CONFIG_ML_MAX_PEERS: every tracked peer needs a WireGuard slot. */
+#if CONFIG_ML_MAX_PEERS > WIREGUARD_MAX_PEERS
+#error "CONFIG_ML_MAX_PEERS exceeds the wireguard_lwip peer slots: set CONFIG_WIREGUARD_MAX_PEERS >= CONFIG_ML_MAX_PEERS"
+#endif
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
 #include <string.h>
 #include <errno.h>
 
@@ -39,7 +56,9 @@ static const char *TAG = "ml_wg_mgr";
 
 /* Forward declarations */
 static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx);
-static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force);
+static void disco_ping_round(microlink_t *ml, int peer_idx, bool force);
+static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip);
+static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip);
 
 /* DISCO message types */
 #define DISCO_MSG_PING          0x01
@@ -67,6 +86,10 @@ static inline bool is_lan_ip(uint32_t ip) {
            (((ip >> 16) & 0xFFF0) == 0xAC10);          /* 172.16-31.x.x */
 }
 
+/* Longest wg_mgr sleep while idle: bounds the granularity of its periodic
+ * work (WG timers every 400 ms, DISCO heartbeats, request pacing). */
+#define ML_WG_IDLE_TICK_MS 100
+
 /* Pending DISCO probe tracking */
 typedef struct {
     uint8_t txid[DISCO_TXID_LEN];
@@ -74,11 +97,33 @@ typedef struct {
     uint16_t dest_port;
     uint64_t sent_ms;
     int peer_index;
+    uint32_t round;     /* disco_ping_round() call this probe belongs to */
     bool active;
 } disco_probe_t;
 
-#define MAX_PENDING_PROBES 32
+/* One probe per destination (see disco_ping_round). Heartbeats on a trusted
+ * path use one slot per peer; discovery rounds use one per endpoint plus one
+ * via DERP, and an unanswered probe holds its slot for
+ * ML_DISCO_PING_TIMEOUT_MS. When the table is full the oldest probe is
+ * evicted (see disco_build_ping). */
+#define MAX_PENDING_PROBES ((ML_MAX_PEERS * 4) > 64 ? (ML_MAX_PEERS * 4) : 64)
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
+static uint32_t s_disco_round;
+
+static uint32_t disco_new_round(void) {
+    if (++s_disco_round == 0) s_disco_round = 1;
+    return s_disco_round;
+}
+
+/* A latency difference below this is noise, not a better path: the RTT
+ * measured here includes up to one wg_mgr loop (10 ms) of scheduling delay
+ * on each side. */
+#define DISCO_RTT_NOISE_MS 10
+
+/* While a direct path is trusted, heartbeats ping only the best path; every
+ * endpoint is pinged again at this interval to find a better one (Tailscale:
+ * upgradeUDPDirectInterval). */
+#define DISCO_FULL_PING_INTERVAL_MS 60000
 
 /* ============================================================================
  * Base64 Key Encoding (wireguard-lwip API requires base64 keys)
@@ -146,7 +191,7 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                 break;
             }
         }
-        ESP_LOGI(TAG, "WG INIT -> %s len=%d key=%02x%02x%02x%02x%02x%02x%02x%02x",
+        ESP_LOGD(TAG, "WG INIT -> %s len=%d key=%02x%02x%02x%02x%02x%02x%02x%02x",
                  hostname, (int)len,
                  peer_public_key[0], peer_public_key[1],
                  peer_public_key[2], peer_public_key[3],
@@ -158,18 +203,18 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
             init_dump_count++;
             /* WG handshake init: type(1) reserved(3) sender(4) ephemeral(32)
              * enc_static(48) enc_timestamp(28) mac1(16) mac2(16) = 148 */
-            ESP_LOGI(TAG, "  type=%02x res=%02x%02x%02x sender=%02x%02x%02x%02x",
+            ESP_LOGD(TAG, "  type=%02x res=%02x%02x%02x sender=%02x%02x%02x%02x",
                      data[0], data[1], data[2], data[3],
                      data[4], data[5], data[6], data[7]);
-            ESP_LOGI(TAG, "  ephemeral=%02x%02x%02x%02x...%02x%02x%02x%02x",
+            ESP_LOGD(TAG, "  ephemeral=%02x%02x%02x%02x...%02x%02x%02x%02x",
                      data[8], data[9], data[10], data[11],
                      data[36], data[37], data[38], data[39]);
-            ESP_LOGI(TAG, "  mac1=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+            ESP_LOGD(TAG, "  mac1=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
                      data[116], data[117], data[118], data[119],
                      data[120], data[121], data[122], data[123],
                      data[124], data[125], data[126], data[127],
                      data[128], data[129], data[130], data[131]);
-            ESP_LOGI(TAG, "  mac2=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+            ESP_LOGD(TAG, "  mac2=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
                      data[132], data[133], data[134], data[135],
                      data[136], data[137], data[138], data[139],
                      data[140], data[141], data[142], data[143],
@@ -189,30 +234,76 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
  * on that thread. */
 static struct udp_pcb *s_wg_output_pcb = NULL;
 
-/* [wg_udp_output_cb thread-safety] This callback has two callers running on
- * different tasks: data packets arrive via ip4_output -> wireguardif_output
- * on tcpip_thread, while handshakes/keepalives call it directly from
- * ml_wg_mgr. CONFIG_LWIP_TCPIP_CORE_LOCKING is disabled, so raw APIs such as
- * udp_sendto() may only be used by one thread; concurrent use from two tasks
- * corrupts the heap. Same bug class as upstream PR #20 (that one was an RX
- * path calling ip_input from the wrong task; this is the TX equivalent).
- * microlink already has the correct pattern for this in ml_zerocopy.c
- * (tcpip_callback for thread safety) — follow that shape here, using
- * tcpip_try_callback (drop-on-full instead of blocking the caller) since
- * handshakes/keepalives are small (<=148B) and seconds apart, so a pool
- * isn't justified. */
+/* Context for dispatching udp_sendto() onto tcpip_thread when wg_udp_output_cb
+ * isn't already running there. */
 typedef struct {
     struct udp_pcb *pcb;
+    struct pbuf *p;
     ip_addr_t dst;
-    uint16_t port;
-    uint16_t len;
-    uint8_t data[];
-} wg_tx_defer_t;
+    u16_t port;
+    err_t result;
+    SemaphoreHandle_t done;
+} wg_udp_send_ctx_t;
+
+static void wg_udp_sendto_in_tcpip(void *arg) {
+    wg_udp_send_ctx_t *sctx = (wg_udp_send_ctx_t *)arg;
+    sctx->result = udp_sendto(sctx->pcb, sctx->p, &sctx->dst, sctx->port);
+    xSemaphoreGive(sctx->done);
+}
+
+/* Shared by the byte-buffer (#28) and zero-copy pbuf (#33)
+ * output callbacks: send directly when already on tcpip_thread, otherwise
+ * dispatch and wait. Does not consume p. */
+static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t port) {
+    if (sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
+        return udp_sendto(s_wg_output_pcb, p, dst, port);
+    }
+    wg_udp_send_ctx_t sctx = {
+        .pcb = s_wg_output_pcb, .p = p, .dst = *dst, .port = port,
+        .done = xSemaphoreCreateBinary(),
+    };
+    if (!sctx.done) return ERR_MEM;
+    err_t cb_err = tcpip_callback(wg_udp_sendto_in_tcpip, &sctx);
+    if (cb_err != ERR_OK) {
+        vSemaphoreDelete(sctx.done);
+        return cb_err;
+    }
+    xSemaphoreTake(sctx.done, portMAX_DELAY);
+    vSemaphoreDelete(sctx.done);
+    return sctx.result;
+}
+
+/* Zero-copy WireGuard output. The encrypted pbuf is already PBUF_TRANSPORT
+ * with header room, so it goes straight to udp_sendto - no mem_malloc, no
+ * linearise, no second pbuf, no second copy. Ownership stays with
+ * wireguardif: udp_sendto does not consume q, and this callback is
+ * synchronous, so the caller's pbuf_free still applies. */
+static err_t wg_udp_output_pbuf_cb(uint32_t dest_ip, uint16_t dest_port,
+                                    struct pbuf *q, void *ctx) {
+    (void)ctx;
+    if (!s_wg_output_pcb) return ERR_CONN;
+
+    ip_addr_t dst;
+    IP_SET_TYPE_VAL(dst, IPADDR_TYPE_V4);
+    ip4_addr_set_u32(ip_2_ip4(&dst), dest_ip);  /* already network byte order */
+
+    /* #33 called udp_sendto() unconditionally, which bypasses
+     * #28's thread-safety dispatch (this callback takes precedence over the
+     * byte-buffer one, and also runs on the wg_mgr task for handshakes and
+     * keepalives). */
+    return wg_udp_sendto_any_ctx(q, &dst, dest_port);
+}
 
 /* Custom pbuf wrapping a SPIRAM-backed payload for the WG magicsock TX path.
  * lwIP's PBUF_RAM pool lives in internal DRAM and fragments under sustained
  * high packet rate (observed ~140pps causing periodic mem_malloc failure on
  * ~1312-byte WG packets); this moves the per-packet payload to SPIRAM.
+ *
+ * Only the byte-buffer callback below uses it. wireguardif prefers the
+ * zero-copy wg_udp_output_pbuf_cb() whenever it is registered (it always is,
+ * see wg_init_interface()), so this covers the fallback path only; the
+ * encrypted pbuf that the zero-copy path sends is allocated inside
+ * wireguardif.
  *
  * Uses PBUF_RAW as the layer (not PBUF_TRANSPORT): pbuf_add_header() (the
  * non-forced call every TX path uses) unconditionally fails for PBUF_REF-type
@@ -247,16 +338,6 @@ static struct pbuf *wg_alloc_tx_pbuf(const uint8_t *data, uint16_t len) {
     return p;
 }
 
-static void wg_send_in_tcpip(void *arg) {
-    wg_tx_defer_t *d = (wg_tx_defer_t *)arg;
-    struct pbuf *p = wg_alloc_tx_pbuf(d->data, d->len);
-    if (p) {
-        udp_sendto(d->pcb, p, &d->dst, d->port);
-        pbuf_free(p);
-    }
-    free(d);
-}
-
 static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
@@ -264,7 +345,7 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
 
     /* Log WG packets sent via direct UDP */
     uint32_t ip_host = ntohl(dest_ip);
-    ESP_LOGI(TAG, "WG UDP TX: %d bytes -> %d.%d.%d.%d:%d type=%d",
+    ESP_LOGD(TAG, "WG UDP TX: %d bytes -> %d.%d.%d.%d:%d type=%d",
              (int)len,
              (int)((ip_host >> 24) & 0xFF), (int)((ip_host >> 16) & 0xFF),
              (int)((ip_host >> 8) & 0xFF), (int)(ip_host & 0xFF),
@@ -273,35 +354,334 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
 
     if (!s_wg_output_pcb) return ERR_CONN;
 
+    if (len > 0xFFFF) return ERR_VAL;
+    struct pbuf *p = wg_alloc_tx_pbuf(data, (uint16_t)len);
+    if (!p) return ERR_MEM;
+
     ip_addr_t dst;
     IP_SET_TYPE_VAL(dst, IPADDR_TYPE_V4);
     ip4_addr_set_u32(ip_2_ip4(&dst), dest_ip);  /* already network byte order */
 
-    if (sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
-        struct pbuf *p = wg_alloc_tx_pbuf(data, (uint16_t)len);
-        if (!p) return ERR_MEM;
-        err_t err = udp_sendto(s_wg_output_pcb, p, &dst, dest_port);
-        pbuf_free(p);
-        return err;
-    }
-
-    wg_tx_defer_t *d = (wg_tx_defer_t *)malloc(sizeof(*d) + len);
-    if (!d) return ERR_MEM;
-    d->pcb = s_wg_output_pcb;
-    d->dst = dst;
-    d->port = dest_port;
-    d->len = (uint16_t)len;
-    memcpy(d->data, data, len);
-    if (tcpip_try_callback(wg_send_in_tcpip, d) != ERR_OK) {
-        free(d);
-        return ERR_MEM;
-    }
-    return ERR_OK;
+    /* udp_sendto() is raw lwIP core API - not thread-safe unless called from
+     * tcpip_thread. This callback runs from two different contexts: from
+     * tcpip_thread itself (when an app socket's send routes through the WG
+     * netif) and directly from ml_wg_mgr's own task (handshakes, keepalives,
+     * periodic housekeeping - confirmed on real hardware via
+     * CONFIG_LWIP_CHECK_THREAD_SAFETY, which caught this exact call during a
+     * one-shot handshake triggered from process_disco_pong()). Calling
+     * tcpip_callback() and blocking for the result when *already* on
+     * tcpip_thread would deadlock (tcpip_thread can't service its own queued
+     * callback while blocked waiting on it) - hence the explicit check
+     * rather than always dispatching. pbuf_alloc()/pbuf_free() aren't core
+     * state and don't need this - only the actual PCB send does. */
+    err_t err = wg_udp_sendto_any_ctx(p, &dst, dest_port);
+    pbuf_free(p);
+    return err;
 }
 
 /* ============================================================================
  * WireGuard Interface Initialization
  * ========================================================================== */
+
+/* The wireguard_device behind the WG netif, for code on the wg_mgr task.
+ * wireguard-lwip 2.0 hides netif->state (NULL) on tcpip_thread for the
+ * length of every link change it makes (ESP-IDF 6.x netif callback, see
+ * wireguardif_netif_set_link()), and wg_mgr runs on the other core, so a
+ * NULL read here can be that transient rather than a missing device. Look
+ * again before giving up, instead of dropping a packet or judging a live
+ * direct path dead. The hide lasts microseconds, so retry with short busy
+ * waits first (about 1 ms in all) and sleep a single tick only after that:
+ * at CONFIG_FREERTOS_HZ=100 one tick is 10 ms of stalled wg_mgr. Not for
+ * tcpip_thread itself. */
+#define WG_MGR_DEVICE_SPINS    20
+#define WG_MGR_DEVICE_SPIN_US  50
+static struct wireguard_device *wg_mgr_device(struct netif *netif) {
+    if (!netif) return NULL;
+    for (int tries = 0; tries <= WG_MGR_DEVICE_SPINS + 1; tries++) {
+        void *state = __atomic_load_n(&netif->state, __ATOMIC_ACQUIRE);
+        if (state) return (struct wireguard_device *)state;
+        if (tries < WG_MGR_DEVICE_SPINS) {
+            taskYIELD();
+            esp_rom_delay_us(WG_MGR_DEVICE_SPIN_US);
+        } else if (tries == WG_MGR_DEVICE_SPINS) {
+            vTaskDelay(1);
+        }
+    }
+    return NULL;
+}
+
+/* Splices netif into lwIP's global netif_list and brings it up. Like
+ * netif_set_up()/netif_set_link_up() themselves, direct netif_list
+ * manipulation is core lwIP state and must only happen on tcpip_thread -
+ * confirmed on real hardware via CONFIG_LWIP_CHECK_THREAD_SAFETY, which
+ * asserts immediately if this runs anywhere else (this used to run inline
+ * on ml_wg_mgr's own task). Dispatched via tcpip_callback() + a semaphore,
+ * matching the same pattern ml_zerocopy.c already uses for its own PCB
+ * setup - this runs once at startup, not per-packet, so the round-trip
+ * cost is irrelevant. */
+typedef struct {
+    struct netif *netif;
+    SemaphoreHandle_t done;
+    bool napt;          /* subnet router: masquerade forwarded traffic */
+    bool napt_failed;
+    bool ip6;           /* exit node: tailnet IPv6 address + NAT66 */
+    uint8_t ip6addr[16];
+} wg_netif_up_ctx_t;
+
+static void wg_netif_bring_up_in_tcpip(void *arg) {
+    wg_netif_up_ctx_t *ctx = (wg_netif_up_ctx_t *)arg;
+    ctx->netif->next = netif_list;
+    netif_list = ctx->netif;
+    /* Bring the interface up with netif->state temporarily NULL: on
+     * ESP-IDF 6.x the global netif ext callback (esp_netif_lwip.c) takes
+     * netif->state for an esp_netif_t* on link changes (and writes to it),
+     * which on this netif is the wireguard_device. */
+    void *wg_state = ctx->netif->state;
+    ctx->netif->state = NULL;
+    netif_set_up(ctx->netif);
+    netif_set_link_up(ctx->netif);
+    ctx->netif->state = wg_state;
+#if IP_NAPT
+    /* lwIP translates forwarded packets whose *input* netif has NAPT on:
+     * tailnet traffic for an advertised route leaves the LAN interface
+     * with that interface's address as source, and replies arriving there
+     * are mapped back and routed into the tunnel. Needs the netif up. */
+    if (ctx->napt && !ip_napt_enable_netif(ctx->netif, 1)) ctx->napt_failed = true;
+#endif
+#ifdef CONFIG_ML_ROUTER_IPV6
+    if (ctx->ip6) {
+        /* Our tailnet IPv6 address, usable at once (no DAD over a point-to-
+         * point tunnel): lwIP then routes the tailnet /64 into the tunnel,
+         * and NAT66 maps peers' IPv6 to the LAN address. */
+        ip6_addr_t a;
+        memset(&a, 0, sizeof(a));
+        memcpy(a.addr, ctx->ip6addr, 16);
+        s8_t i = -1;
+        if (netif_add_ip6_address(ctx->netif, &a, &i) == ERR_OK && i >= 0) {
+            /* Set the state directly: netif_ip6_addr_set_state() runs the
+             * netif callbacks, and ESP-IDF's (esp_netif_internal_nd6_cb)
+             * takes netif->state for an esp_netif_t, which on this netif is
+             * the WireGuard device (crash). The address is static (infinite
+             * lifetime) and DAD is pointless on the tunnel, so lwIP never
+             * changes this state again. */
+            ctx->netif->ip6_addr_state[i] = IP6_ADDR_PREFERRED;
+            ml_nat66_attach(ctx->netif, ctx->ip6addr);
+        }
+    }
+#endif
+    xSemaphoreGive(ctx->done);
+}
+
+/* udp_new() (raw lwIP PCB allocation) has the same tcpip_thread-only
+ * requirement - confirmed via the same CONFIG_LWIP_CHECK_THREAD_SAFETY
+ * assertion once wg_netif_bring_up_in_tcpip() above stopped masking it.
+ * Same dispatch pattern; only touches the module-static s_wg_output_pcb,
+ * so no per-call context struct needed beyond the semaphore. */
+static SemaphoreHandle_t s_wg_output_pcb_done;
+static void wg_output_pcb_create_in_tcpip(void *arg) {
+    (void)arg;
+    s_wg_output_pcb = udp_new();
+    if (s_wg_output_pcb) {
+        /* Set source port to 51820 (matching DISCO socket) WITHOUT calling
+         * udp_bind — avoids registering for input which would steal WG
+         * responses from the DISCO BSD socket. udp_sendto uses local_port. */
+        s_wg_output_pcb->local_port = 51820;
+        /* DSCP 46 (EF) → WMM AC_VO for low-latency WiFi scheduling */
+        s_wg_output_pcb->tos = 0xB8;
+    }
+    xSemaphoreGive(s_wg_output_pcb_done);
+}
+
+/* Takes the WG netif out of lwIP and frees its WireGuard device, on
+ * tcpip_thread like the bring-up above. Posted through the mailbox (not run
+ * under the core lock), so every message queued before it has already run:
+ * packet input for the netif (tcpip_inpkt from wireguardif) and loopback
+ * polls (netif_poll), which reference the netif and, through replies sent
+ * back out of it, the device. Nothing queues new ones afterwards: wg_mgr has
+ * stopped and the zero-copy PCB is gone. Approach from antmanler 8de2c80 and
+ * ad7cf1c; device free from Csontikka 70cfeba / antmanler 480d905. */
+typedef struct {
+    struct netif *netif;
+    SemaphoreHandle_t done;
+} wg_netif_down_ctx_t;
+
+static void wg_netif_remove_in_tcpip(void *arg) {
+    wg_netif_down_ctx_t *ctx = (wg_netif_down_ctx_t *)arg;
+    struct netif *netif = ctx->netif;
+#ifdef CONFIG_ML_ROUTER_IPV6
+    ml_nat66_attach(NULL, NULL);
+#endif
+#if IP_NAPT
+    /* Frees the NAPT table if no other netif uses it; needs the netif up */
+    if (netif->napt) ip_napt_enable_netif(netif, 0);
+#endif
+    /* Same as at bring-up: hide netif->state (the wireguard_device) from
+     * ESP-IDF 6.x's netif ext callback, which would read it as an
+     * esp_netif_t* and write into it on the link and admin changes. */
+    void *wg_state = netif->state;
+    netif->state = NULL;
+    netif_set_link_down(netif);
+    netif_set_down(netif);
+    netif_remove(netif);
+    netif->state = wg_state;
+#if LWIP_NETIF_LOOPBACK
+    /* netif_remove leaves looped-back packets queued on the netif. */
+    struct pbuf *loop = netif->loop_first;
+    netif->loop_first = netif->loop_last = NULL;
+    if (loop) pbuf_free(loop);
+#endif
+    /* Cancels the device timer (sys_untimeout is tcpip_thread-only), then
+     * zeroes and frees the ~15 KB device: private key, peers, session keys.
+     * It used to be leaked on every stop. */
+    wireguardif_free(netif);
+    xSemaphoreGive(ctx->done);
+}
+
+/* A netif that can't be taken out of lwIP is leaked, but app traffic to
+ * 100.64/10 may still route through it on tcpip_thread. Detach the device's
+ * output callbacks (their ctx is ml, which microlink_destroy() frees later),
+ * so output fails instead of calling back into ml, and try (without
+ * blocking) to take the netif down so lwIP stops routing to it. */
+static void netif_set_down_in_tcpip(void *arg) {
+    struct netif *netif = (struct netif *)arg;
+    /* netif->state is the wireguard_device: hide it from ESP-IDF 6.x's
+     * netif ext callback (see wg_netif_bring_up_in_tcpip). Output on this
+     * netif also runs on tcpip_thread, so nothing sees the NULL. */
+    void *wg_state = netif->state;
+    netif->state = NULL;
+    netif_set_down(netif);
+    netif->state = wg_state;
+}
+
+static void wg_abandon_netif(struct netif *netif) {
+    wireguardif_detach_outputs(netif);
+    if (tcpip_try_callback(netif_set_down_in_tcpip, netif) != ERR_OK) {
+        ESP_LOGE(TAG, "Could not post netif_set_down for the leaked WG netif");
+    }
+}
+
+static void wg_teardown_interface(microlink_t *ml) {
+    struct netif *netif = (struct netif *)ml->wg_netif;
+    if (!netif) return;
+
+#ifdef CONFIG_ML_ZERO_COPY_WG
+    /* The zero-copy receive callback (tcpip_thread) reads ml->wg_netif and
+     * feeds its device; remove the PCB first. wg_mgr is its only sender. */
+    if (ml_zerocopy_deinit(ml) != ESP_OK) {
+        /* The PCB is still registered and tcpip_thread unreachable: the
+         * netif can't be taken out of lwIP either. Unpublish it and leak
+         * the netif and device rather than free what lwIP may still use. */
+        ml->wg_netif = NULL;
+        ESP_LOGE(TAG, "Zero-copy PCB still live; leaking the WG netif and device");
+        wg_abandon_netif(netif);
+        return;
+    }
+#endif
+    /* Unpublish before teardown, not after the free. */
+    ml->wg_netif = NULL;
+
+    ML_HEAP_TRACE("wg_mgr: netif teardown begin");
+    StaticSemaphore_t done_buf;
+    wg_netif_down_ctx_t ctx = {
+        .netif = netif,
+        .done = xSemaphoreCreateBinaryStatic(&done_buf),
+    };
+    err_t err = ERR_MEM;
+    for (int i = 0; i < 20; i++) {
+        err = tcpip_callback(wg_netif_remove_in_tcpip, &ctx);
+        if (err == ERR_OK) break;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (err != ERR_OK) {
+        /* Freeing a netif lwIP may still route through would crash the
+         * tcpip_thread; leaking it is the lesser evil. */
+        ESP_LOGE(TAG, "Could not reach tcpip_thread to remove the WG netif (%d); leaking it", err);
+        vSemaphoreDelete(ctx.done);
+        wg_abandon_netif(netif);
+        return;
+    }
+    xSemaphoreTake(ctx.done, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done);
+    free(netif);
+    ESP_LOGI(TAG, "WireGuard interface removed and device freed");
+    ML_HEAP_TRACE("wg_mgr: netif + device freed");
+}
+
+/* Frees the device of a netif that never reached lwIP (bring-up failed).
+ * Magicsock mode never arms the device timer and has no device PCB, so no
+ * tcpip_thread work is needed. */
+static void wg_free_unlinked_device(struct netif *netif) {
+    struct wireguard_device *device = (struct wireguard_device *)netif->state;
+    if (!device) return;
+    netif->state = NULL;
+    mbedtls_platform_zeroize(device, sizeof(*device));
+    mem_free(device);
+}
+
+#ifdef CONFIG_ML_ROUTER_IPV6
+static bool exit_node(const microlink_t *ml) {
+    return ml_routes_is_exit_node(ml->routes, ml->route_count);
+}
+/* Forwarding IPv6: built in, an exit node or IPv6 routes, and the control
+ * plane gave us a tailnet IPv6 address. */
+static bool v6fwd_active(const microlink_t *ml) {
+    return ml->has_vpn_ip6 && (exit_node(ml) || ml->route6_count > 0);
+}
+#endif
+
+/* Add the peer's tailnet IPv6 /128 to its WireGuard peer (exit node only),
+ * so its IPv6 passes the inner-source check and replies find it. */
+static void wg_peer_sync_ip6(microlink_t *ml, ml_peer_t *p) {
+#ifdef CONFIG_ML_ROUTER_IPV6
+    if (!v6fwd_active(ml) || !p->has_ip6 || p->ip6_installed || p->wg_peer_index < 0 || !ml->wg_netif) return;
+    ip_addr_t ip, mask;
+    memset(&ip, 0, sizeof(ip));
+    memset(&mask, 0, sizeof(mask));
+    IP_SET_TYPE_VAL(ip, IPADDR_TYPE_V6);
+    IP_SET_TYPE_VAL(mask, IPADDR_TYPE_V6);
+    memcpy(ip_2_ip6(&ip)->addr, p->vpn_ip6, 16);
+    memset(ip_2_ip6(&mask)->addr, 0xFF, 16);
+    if (wireguardif_add_allowed_ip((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, &ip, &mask) == ERR_OK) {
+        p->ip6_installed = true;
+    } else {
+        ESP_LOGW(TAG, "Could not add the IPv6 address of %s to its WireGuard peer", p->hostname);
+    }
+#else
+    (void)ml; (void)p;
+#endif
+}
+
+/* Tailnet packet filter hooks (run on the RX task / tcpip_thread). */
+static bool wg_filter_rx_cb(void *ctx, const uint8_t *pkt, size_t len) {
+    /* Keep the filter's local addresses (tailnet IP + advertised routes)
+     * in step with ml->vpn_ip, which the coord task can change at any
+     * time. The cache (per context: ml_filter is reset by destroy, so a
+     * new instance must push again) only saves taking the filter lock per
+     * packet; if two receive paths (wg_mgr, zero-copy on tcpip_thread)
+     * race on it, both just push the same values. */
+    microlink_t *ml = (microlink_t *)ctx;
+    uint32_t self = ml->vpn_ip;
+    bool v6 = ml->has_vpn_ip6;
+    if (self != ml->filter_local_ip || v6 != ml->filter_local_ip6) {
+        ml_filter_set_local(self, ml->routes, ml->route_count);
+#ifdef CONFIG_ML_ROUTER_IPV6
+        /* IPv6 is only set up on the WG netif when we forward it */
+        if (v6fwd_active(ml)) {
+            ml_filter_set_local6(ml->vpn_ip6, exit_node(ml), ml->routes6, ml->route6_count);
+        } else {
+            ml_filter_set_local6(NULL, false, NULL, 0);
+        }
+#endif
+        ml->filter_local_ip = self;
+        ml->filter_local_ip6 = v6;
+    }
+    return ml_filter_check_inbound(pkt, len, (uint32_t)ml_get_time_ms());
+}
+
+static void wg_filter_tx_cb(void *ctx, const uint8_t *pkt, size_t len) {
+    (void)ctx;
+    ml_filter_note_outbound(pkt, len, (uint32_t)ml_get_time_ms());
+}
 
 static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Convert our WG private key to base64 */
@@ -333,17 +713,6 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
         return ESP_FAIL;
     }
 
-    /* Tailscale-standard MTU, replacing wireguardif's default 1420.
-     *
-     * 1420 advertises TCP MSS 1380 -> peer sends 1420B inner packets -> +60B
-     * WG encap +28B IP/UDP = 1508B on the wire, over the WiFi MTU of 1500 ->
-     * the sender fragments, and esp-idf lwIP has IP reassembly disabled by
-     * default, so every fragmented packet is silently dropped (large TCP
-     * downlinks crawl while small uplink packets flow fine). 1280 is what
-     * Tailscale itself uses (macOS utun MTU = 1280), leaving 1280+60+28 =
-     * 1368 on the wire - safe margin. */
-    netif->mtu = 1280;
-
     /* Set IP addresses: our VPN IP (or temporary until we get one) */
     if (ml->vpn_ip != 0) {
         uint8_t a = (ml->vpn_ip >> 24) & 0xFF;
@@ -363,38 +732,86 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
      * callback uses raw udp_sendto (not BSD sendto) to avoid deadlock. */
     netif->input = tcpip_input;
 
-    /* Add to lwIP netif list (bypass netif_add which wants init callback) */
-    netif->next = netif_list;
-    netif_list = netif;
-
-    /* Bring interface up — temporarily NULL state so ESP-IDF's global
-     * netif ext callback (esp_netif_lwip.c) doesn't misinterpret the
-     * wireguard_device* stored in netif->state as an esp_netif_t*. */
-    void *wg_state = netif->state;
-    netif->state = NULL;
-    netif_set_up(netif);
-    netif_set_link_up(netif);
-    netif->state = wg_state;
+    /* Add to lwIP netif list and bring up on tcpip_thread (bypass netif_add
+     * which wants init callback) - see wg_netif_bring_up_in_tcpip() above. */
+    {
+        wg_netif_up_ctx_t ctx = { .netif = netif, .done = xSemaphoreCreateBinary(),
+                                  .napt = ml->route_count > 0, .napt_failed = false };
+#ifdef CONFIG_ML_ROUTER_IPV6
+        if (v6fwd_active(ml)) {
+            ctx.ip6 = true;
+            memcpy(ctx.ip6addr, ml->vpn_ip6, 16);
+            /* NAT66 needs a global address on the LAN side: make sure SLAAC
+             * runs there (it needs a link-local address first). */
+            static const char *const lan_keys[] = { "WIFI_STA_DEF", "ETH_DEF" };
+            for (size_t k = 0; k < sizeof(lan_keys) / sizeof(lan_keys[0]); k++) {
+                esp_netif_t *lan = esp_netif_get_handle_from_ifkey(lan_keys[k]);
+                esp_ip6_addr_t ll;
+                if (lan && esp_netif_get_ip6_linklocal(lan, &ll) != ESP_OK) {
+                    esp_netif_create_ip6_linklocal(lan);
+                }
+            }
+            ESP_LOGI(TAG, "Forwarding IPv6 (NAT66)%s", exit_node(ml) ? " as exit node" : "");
+        }
+#endif
+        if (!ctx.done) {
+            ESP_LOGE(TAG, "Failed to allocate netif-up semaphore");
+            wg_free_unlinked_device(netif);
+            free(netif);
+            return ESP_FAIL;
+        }
+        err_t cb_err = tcpip_callback(wg_netif_bring_up_in_tcpip, &ctx);
+        if (cb_err != ERR_OK) {
+            ESP_LOGE(TAG, "tcpip_callback failed to queue netif bring-up: %d", cb_err);
+            vSemaphoreDelete(ctx.done);
+            wg_free_unlinked_device(netif);
+            free(netif);
+            return ESP_FAIL;
+        }
+        xSemaphoreTake(ctx.done, portMAX_DELAY);
+        vSemaphoreDelete(ctx.done);
+        if (ctx.napt_failed) {
+            /* Forwarding without SNAT would send tailnet source addresses
+             * onto the LAN: stop advertising the routes instead, which also
+             * makes the packet filter drop traffic for them. */
+            ESP_LOGE(TAG, "Could not enable NAPT on the WireGuard netif; "
+                          "advertised routes disabled");
+            ml->route_count = 0;
+        }
+    }
 
     /* Create raw UDP PCB for WG output (avoids BSD sendto deadlock on TCPIP
-     * thread).  Bind to port 51820 to match the DISCO socket source port.
-     * The existing BSD disco_sock4 is only used from the wg_mgr task for
-     * DISCO/STUN; this raw PCB is used from the TCPIP thread for WG output. */
+     * thread).  Bind to port 51820 to match the DISCO socket source port. */
     if (!s_wg_output_pcb) {
-        s_wg_output_pcb = udp_new();
-        if (s_wg_output_pcb) {
-            /* Set source port to 51820 (matching DISCO socket) WITHOUT calling
-             * udp_bind — avoids registering for input which would steal WG
-             * responses from the DISCO BSD socket. udp_sendto uses local_port. */
-            s_wg_output_pcb->local_port = 51820;
-            /* DSCP 46 (EF) → WMM AC_VO for low-latency WiFi scheduling */
-            s_wg_output_pcb->tos = 0xB8;
+        /* netif is already linked into netif_list at this
+         * point, so it must not be freed on failure; fall through with
+         * s_wg_output_pcb == NULL (output cb returns ERR_CONN, DERP still
+         * works) - same degraded behaviour as main when udp_new() failed. */
+        s_wg_output_pcb_done = xSemaphoreCreateBinary();
+        if (!s_wg_output_pcb_done) {
+            ESP_LOGE(TAG, "Failed to allocate WG output PCB semaphore");
+        } else if (tcpip_callback(wg_output_pcb_create_in_tcpip, NULL) != ERR_OK) {
+            ESP_LOGE(TAG, "tcpip_callback failed to queue WG output PCB creation");
+            vSemaphoreDelete(s_wg_output_pcb_done);
+            s_wg_output_pcb_done = NULL;
+        } else {
+            xSemaphoreTake(s_wg_output_pcb_done, portMAX_DELAY);
+            vSemaphoreDelete(s_wg_output_pcb_done);
+            s_wg_output_pcb_done = NULL;
         }
     }
 
     /* Register output callbacks for magicsock mode */
     wireguardif_set_derp_output(netif, wg_derp_output_cb, ml);
+#if defined(CONFIG_ML_PACKET_FILTER_ENFORCE) || defined(CONFIG_ML_PACKET_FILTER_LOG) || \
+    defined(CONFIG_ML_SUBNET_ROUTER)
+    /* With forwarding on, the destination check in ml_filter is what stops
+     * a peer from reaching addresses outside the advertised routes, so the
+     * hook is needed even when ACL enforcement is off. */
+    wireguardif_set_ip_filter(netif, wg_filter_rx_cb, wg_filter_tx_cb, ml);
+#endif
     wireguardif_set_udp_output(netif, wg_udp_output_cb, ml);
+    wireguardif_set_udp_output_pbuf(netif, wg_udp_output_pbuf_cb, ml);
 
     /* On cellular AT socket bridge, force all WG output through DERP relay.
      * AT sockets are TCP-only, so direct UDP is impossible.
@@ -416,7 +833,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
 
     /* Verify WG device public key matches our expected key */
     {
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        struct wireguard_device *dev = wg_mgr_device(netif);
         if (dev) {
             bool match = (memcmp(dev->public_key, ml->wg_public_key, 32) == 0);
             ESP_LOGI(TAG, "WG device pubkey: %02x%02x%02x%02x... %s ml->wg_public_key",
@@ -435,6 +852,12 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     return ESP_OK;
 }
 
+/* Known gaps (release audit I1, not fixed here): this writes netif->ip_addr
+ * from the wg_mgr task rather than on tcpip_thread (it runs once, before any
+ * traffic, so it has not mattered in practice), and it is only called at
+ * WG init: a VPN IP change received later on the long-poll is never applied
+ * to the WG netif. Fixing it means dispatching netif_set_ipaddr() to
+ * tcpip_thread and calling this when coord reports a new address. */
 static void wg_update_vpn_ip(microlink_t *ml) {
     if (ml->wg_netif && ml->vpn_ip != 0) {
         struct netif *netif = (struct netif *)ml->wg_netif;
@@ -477,83 +900,79 @@ static int find_peer_by_disco_key(microlink_t *ml, const uint8_t *disco_key) {
     return -1;
 }
 
-/* Reprogram a single already-added peer's allowed_source_ips[0]: 0.0.0.0/0
- * if it's the configured tailnet-range fallback peer, /32 otherwise. Mirrors
- * add_peer()'s initial allowed_ip logic below for the case where the peer
- * is (re)designated as the fallback route after it was already added. */
-static void wg_program_peer_route(microlink_t *ml, ml_peer_t *peer) {
-    if (!ml || !peer || !ml->wg_netif || peer->wg_peer_index < 0) {
-        return;
-    }
-
-    struct netif *netif = (struct netif *)ml->wg_netif;
-    struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-    if (!dev || peer->wg_peer_index >= WIREGUARD_MAX_PEERS) {
-        return;
-    }
-
-    struct wireguard_peer *wg_peer = &dev->peers[peer->wg_peer_index];
-    memset(wg_peer->allowed_source_ips, 0, sizeof(wg_peer->allowed_source_ips));
-
-    if (ml->exit_node_ip != 0 && peer->vpn_ip == ml->exit_node_ip) {
-        ip_addr_set_any(false, &wg_peer->allowed_source_ips[0].ip);
-        ip_addr_set_any(false, &wg_peer->allowed_source_ips[0].mask);
-        wg_peer->allowed_source_ips[0].valid = true;
-        ESP_LOGI(TAG, "Peer %s set as tailnet-range fallback route", peer->hostname);
-        return;
-    }
-
-    uint8_t ip_a = (peer->vpn_ip >> 24) & 0xFF;
-    uint8_t ip_b = (peer->vpn_ip >> 16) & 0xFF;
-    uint8_t ip_c = (peer->vpn_ip >> 8) & 0xFF;
-    uint8_t ip_d = peer->vpn_ip & 0xFF;
-    IP4_ADDR(&wg_peer->allowed_source_ips[0].ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
-    IP4_ADDR(&wg_peer->allowed_source_ips[0].mask.u_addr.ip4, 255, 255, 255, 255);
-    wg_peer->allowed_source_ips[0].ip.type = IPADDR_TYPE_V4;
-    wg_peer->allowed_source_ips[0].mask.type = IPADDR_TYPE_V4;
-    wg_peer->allowed_source_ips[0].valid = true;
-}
-
-/* Designate (or clear, if peer_vpn_ip == 0) the tailnet-range fallback peer.
- * Deliberately does NOT widen the WG netif's own netmask -- it stays at the
- * tailnet /10 always (set once in wg_init_interface()), so only destinations
- * actually inside the tailnet CGNAT range ever route through WireGuard at
- * all. Only the designated peer's own allowed_ip widens to 0.0.0.0/0, making
- * it a fallback route within that range for peers not in our own table --
- * general internet-bound traffic is never affected either way. */
-static void wg_apply_exit_node(microlink_t *ml, uint32_t peer_vpn_ip) {
-    ml->exit_node_ip = peer_vpn_ip;
-
-    char ip_str[16];
-    if (peer_vpn_ip != 0) {
-        microlink_ip_to_str(peer_vpn_ip, ip_str);
-        ESP_LOGI(TAG, "Applying tailnet-range fallback route via %s", ip_str);
-    } else {
-        ESP_LOGI(TAG, "Clearing tailnet-range fallback route");
-    }
-
+static int find_peer_by_node_id(microlink_t *ml, int64_t node_id) {
+    if (node_id == 0) return -1;
     for (int i = 0; i < ml->peer_count; i++) {
-        if (!ml->peers[i].active) {
-            continue;
+        if (ml->peers[i].active && ml->peers[i].node_id == node_id) {
+            return i;
         }
-        wg_program_peer_route(ml, &ml->peers[i]);
     }
-
-    /* Programming allowed_ip=0.0.0.0/0 on the peer above only makes it a
-     * fallback route -- it does NOT by itself establish a WireGuard session
-     * with it. Our own TCP/UDP API paths (ml_tcp.c/ml_udp.c) always call
-     * ml_wg_mgr_trigger_handshake() before sending; a fallback-routed packet
-     * for some OTHER peer does not go through that path, so if the fallback
-     * peer has never handshaken with us -- e.g. it's only reachable via
-     * DERP, where the one-shot direct-pong handshake kick in
-     * process_disco_pong() never fires -- no session ever forms and any
-     * packet relying on the fallback route silently dies with "No valid
-     * keys!" inside wireguard-lwip. Explicitly kick a handshake (DERP +
-     * direct-if-known) so the fallback peer actually has a live session. */
-    if (peer_vpn_ip != 0) {
-        ml_wg_mgr_trigger_handshake(ml, peer_vpn_ip);
-    }
+    return -1;
 }
+
+/* Merge an endpoint list into a peer, preserving per-endpoint last_ping_ms
+ * for addresses that are still present (Tailscale's endpointState map isn't
+ * wholesale-replaced on a netmap refresh). Returns true if the set changed. */
+static bool merge_endpoints(ml_peer_t *p, const ml_peer_update_t *update) {
+    if (update->endpoint_count <= 0) return false;
+    bool changed = (p->endpoint_count != update->endpoint_count);
+    typeof(p->endpoints) old;
+    int old_count = p->endpoint_count;
+    memcpy(old, p->endpoints, sizeof(old));
+    p->endpoint_count = update->endpoint_count;
+    for (int i = 0; i < update->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+        uint64_t preserved_last_ping = 0;
+        bool found = false;
+        for (int j = 0; j < old_count && j < ML_MAX_ENDPOINTS; j++) {
+            if (old[j].ip == update->endpoints[i].ip && old[j].port == update->endpoints[i].port) {
+                preserved_last_ping = old[j].last_ping_ms;
+                found = true;
+                break;
+            }
+        }
+        if (!found) changed = true;
+        p->endpoints[i].ip = update->endpoints[i].ip;
+        p->endpoints[i].port = update->endpoints[i].port;
+        p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
+        p->endpoints[i].last_ping_ms = preserved_last_ping;
+    }
+    return changed;
+}
+
+static void remove_peer_idx(microlink_t *ml, int idx);
+
+/* Make an installed peer the tailnet-range fallback route: add 0.0.0.0/0 to
+ * its WireGuard peer next to its own /32. wireguard-lwip routes by longest
+ * prefix, so every other peer's /32 still wins, and an allowed IP belongs to
+ * one peer only, so this also takes 0.0.0.0/0 away from a previously
+ * designated peer (which keeps its /32 and its session). Goes through
+ * wireguardif_add_allowed_ip(), which takes the device state lock, instead
+ * of writing allowed_source_ips through netif->state. Fails when the peer has
+ * no free allowed-IP slot (WIREGUARD_MAX_SRC_IPS = 2: its /32 plus, with
+ * CONFIG_ML_ROUTER_IPV6, its IPv6 /128). */
+static bool wg_add_fallback_route(microlink_t *ml, ml_peer_t *p) {
+    if (!ml->wg_netif || p->wg_peer_index < 0) return false;
+    ip_addr_t any = IPADDR4_INIT(0);
+    err_t err = wireguardif_add_allowed_ip((struct netif *)ml->wg_netif,
+                                           (u8_t)p->wg_peer_index, &any, &any);
+    if (err != ERR_OK) {
+        ESP_LOGW(TAG, "Could not make %s the tailnet-range fallback route (%d): "
+                      "no free allowed-IP slot", p->hostname, err);
+        return false;
+    }
+    ESP_LOGI(TAG, "Peer %s set as tailnet-range fallback route", p->hostname);
+    return true;
+}
+
+#ifdef CONFIG_ML_WG_TS_PERSIST
+/* remote_initiation_accepted: runs on the rx path (this task, or the tcpip
+ * thread in zero-copy mode) right after the handshake response is sent.
+ * Only flag the slot - ml_wg_ts_nvs_poll() reads and saves it from our loop. */
+static void wg_initiation_accepted_cb(struct netif *netif, u8_t peer_index) {
+    (void)netif;
+    ml_wg_ts_nvs_mark_dirty(peer_index);
+}
+#endif
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
@@ -565,8 +984,70 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Check if peer already exists */
     int idx = find_peer_by_key(ml, update->public_key);
     if (idx >= 0) {
-        ESP_LOGI(TAG, "Updating existing peer %s (idx=%d)", update->hostname, idx);
+        ml_peer_t *e = &ml->peers[idx];
+        /* Fast path only for a peer that is already installed in WireGuard.
+         * Peers preloaded from the NVS cache at boot have no WG slot yet
+         * (the netif didn't exist) and must take the full add below, or
+         * every handshake from them fails with "peer not found". */
+        bool installed = (e->wg_peer_index >= 0) || (ml->wg_netif == NULL);
+        if (installed && (update->vpn_ip == 0 || e->vpn_ip == update->vpn_ip)) {
+            /* Metadata refresh of a known peer: keep its WireGuard session,
+             * validated direct path and per-endpoint ping history. (Re-adding
+             * here used to reset all DISCO state on every PeersChanged.) */
+            bool persist = false;
+            if (update->node_id) e->node_id = update->node_id;
+            if (update->netmap_gen) e->netmap_gen = update->netmap_gen;
+            if (update->disco_valid && memcmp(e->disco_key, update->disco_key, 32) != 0) {
+                memcpy(e->disco_key, update->disco_key, 32);
+                e->has_direct_path = false;     /* new disco key: revalidate path */
+                e->trust_until_ms = 0;
+                persist = true;
+            }
+            if (update->hostname[0] && strcmp(e->hostname, update->hostname) != 0) {
+                strlcpy(e->hostname, update->hostname, sizeof(e->hostname));
+                persist = true;
+            }
+            if (update->derp_region > 0 && e->derp_region != update->derp_region) {
+                e->derp_region = update->derp_region;
+                persist = true;
+            }
+            if (update->online_valid) e->online = update->online;
+            if (update->has_ip6 && (!e->has_ip6 || memcmp(e->vpn_ip6, update->vpn_ip6, 16) != 0)) {
+                memcpy(e->vpn_ip6, update->vpn_ip6, 16);
+                e->has_ip6 = true;
+                e->ip6_installed = false;
+            }
+            wg_peer_sync_ip6(ml, e);
+            if (merge_endpoints(e, update)) persist = true;
+            if (persist) ml_peer_nvs_save(e);   /* only write flash when something changed */
+            ESP_LOGD(TAG, "Refreshed peer %s (idx=%d)", e->hostname, idx);
+            return idx;
+        }
+        /* VPN IP changed: the WireGuard allowed-IP must follow, so drop the
+         * WG peer and fall through to a full re-add below. */
+        if (installed) {
+            ESP_LOGI(TAG, "Peer %s changed VPN IP, re-installing", update->hostname);
+        }
+        if (e->wg_peer_index >= 0 && ml->wg_netif) {
+            /* Capture a pending handshake timestamp before the slot is freed */
+            ml_wg_ts_nvs_poll(ml, false);
+            wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)e->wg_peer_index);
+        }
+        e->wg_peer_index = -1;
     } else {
+        /* Same NodeID under a different node key: the node re-registered or
+         * renewed its key and the control plane sent the full record (Peers
+         * or PeersChanged) rather than a PeersChangedPatch. Drop the old
+         * key's entry and WireGuard peer first, as patch_peer() does for a
+         * patched rotation: otherwise the rotated-out key keeps being
+         * accepted, and both WireGuard peers own the same VPN IP. */
+        int old_idx = find_peer_by_node_id(ml, update->node_id);
+        if (old_idx >= 0) {
+            ESP_LOGI(TAG, "Peer %s rotated its node key, re-installing",
+                     ml->peers[old_idx].hostname);
+            remove_peer_idx(ml, old_idx);
+        }
+
         /* Find free slot */
         idx = -1;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
@@ -597,12 +1078,40 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 microlink_ip_to_str(ml->peers[evict_idx].vpn_ip, evict_ip);
                 ESP_LOGW(TAG, "Evicting LRU peer %s (%s) for priority peer %s",
                          ml->peers[evict_idx].hostname, evict_ip, update->hostname);
-                if (ml->peers[evict_idx].wg_peer_index >= 0 && ml->wg_netif) {
-                    wireguardif_remove_peer((struct netif *)ml->wg_netif,
-                                            ml->peers[evict_idx].wg_peer_index);
-                }
-                ml->peers[evict_idx].active = false;
+                /* Full removal like every other path: WireGuard peer, NVS
+                 * entry and pending probes (a late pong must not be matched
+                 * against the slot's next owner). */
+                remove_peer_idx(ml, evict_idx);
                 idx = evict_idx;
+            }
+        }
+
+        /* Table full: an ONLINE peer may replace an OFFLINE one that has no
+         * WireGuard session (e.g. expired or long-gone nodes), so stale
+         * entries can't lock out live devices. When the WG device can't be
+         * read (netif->state still hidden by a link change), sessions are
+         * unknown: replace nobody this time rather than evict a peer whose
+         * session is still valid. */
+        struct wireguard_device *dev = NULL;
+        if (idx < 0 && update->online_valid && update->online && ml->wg_netif) {
+            dev = wg_mgr_device((struct netif *)ml->wg_netif);
+        }
+        if (idx < 0 && update->online_valid && update->online &&
+            (dev || !ml->wg_netif)) {
+            for (int i = 0; i < ML_MAX_PEERS; i++) {
+                ml_peer_t *c = &ml->peers[i];
+                if (!c->active || c->online) continue;
+                if (ml->config.priority_peer_ip != 0 && c->vpn_ip == ml->config.priority_peer_ip) continue;
+                bool has_session = dev && c->wg_peer_index >= 0 && c->wg_peer_index < WIREGUARD_MAX_PEERS &&
+                                   (dev->peers[c->wg_peer_index].curr_keypair.valid ||
+                                    dev->peers[c->wg_peer_index].prev_keypair.valid);
+                if (has_session) continue;
+                ESP_LOGW(TAG, "Peer table full: replacing offline %s with online %s",
+                         c->hostname, update->hostname);
+                remove_peer_idx(ml, i);
+                idx = i;
+                if (idx >= ml->peer_count) ml->peer_count = idx + 1;
+                break;
             }
         }
 
@@ -617,20 +1126,29 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 
     ml_peer_t *p = &ml->peers[idx];
+    p->node_id = update->node_id;
+    p->netmap_gen = update->netmap_gen;
     p->vpn_ip = update->vpn_ip;
+    p->has_ip6 = update->has_ip6;
+    if (update->has_ip6) memcpy(p->vpn_ip6, update->vpn_ip6, 16);
+    p->ip6_installed = false;
     memcpy(p->public_key, update->public_key, 32);
     memcpy(p->disco_key, update->disco_key, 32);
-    memcpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
+    strncpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
     p->hostname[sizeof(p->hostname) - 1] = '\0';
     p->derp_region = update->derp_region;
     p->active = true;
+    p->online = update->online;
 
-    /* Copy endpoints */
+    /* Copy endpoints. New peer, so nothing to preserve - every entry starts
+     * with last_ping_ms=0 ("never pinged yet"), matching a fresh entry in
+     * real Tailscale's endpointState map (a zero time.Time). */
     p->endpoint_count = update->endpoint_count;
     for (int i = 0; i < update->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
         p->endpoints[i].ip = update->endpoints[i].ip;
         p->endpoints[i].port = update->endpoints[i].port;
         p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
+        p->endpoints[i].last_ping_ms = 0;
     }
 
     /* Initialize DISCO rate limiting state */
@@ -643,7 +1161,11 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->has_direct_path = false;
     p->best_ip = 0;
     p->best_port = 0;
+    p->best_rtt_ms = 0;
+    p->best_pong_ms = 0;
+    p->last_full_ping_ms = 0;
     p->wg_peer_index = -1;
+    p->last_hs_kick_ms = 0;
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);
@@ -666,25 +1188,20 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         wg_peer.public_key = peer_b64;
         wg_peer.preshared_key = NULL;
 
-        /* Allowed IP: PEER's VPN IP (or 0.0.0.0/0 if this peer is the
-         * configured tailnet-range fallback route, see wg_program_peer_route()).
-         * wireguard-lwip uses allowed_ip for TWO purposes:
-         * 1. Outbound routing: peer_lookup_by_allowed_ip() matches DESTINATION
-         *    IP to find which peer to route to (wireguardif.c:338)
-         * 2. Inbound validation: checks decrypted packet SOURCE IP matches
-         *    peer's allowed_source_ips (wireguardif.c:507)
+        /* Allowed IP: PEER's VPN IP (the configured tailnet-range fallback
+         * peer also gets 0.0.0.0/0 below, see wg_add_fallback_route()).
+         * wireguard-lwip uses allowed_ip for TWO purposes, both with the same
+         * longest-prefix lookup (wg_peer_lookup_by_allowed_ip()):
+         * 1. Outbound routing: the DESTINATION IP picks the peer.
+         * 2. Inbound validation: the decrypted packet's SOURCE IP must route
+         *    back to the peer that sent it.
          * Must be set to the PEER's VPN IP for both to work correctly. */
-        if (ml->exit_node_ip != 0 && p->vpn_ip == ml->exit_node_ip) {
-            ip_addr_set_any(false, &wg_peer.allowed_ip);
-            ip_addr_set_any(false, &wg_peer.allowed_mask);
-        } else {
-            uint8_t ip_a = (p->vpn_ip >> 24) & 0xFF;
-            uint8_t ip_b = (p->vpn_ip >> 16) & 0xFF;
-            uint8_t ip_c = (p->vpn_ip >> 8) & 0xFF;
-            uint8_t ip_d = p->vpn_ip & 0xFF;
-            IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
-            IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
-        }
+        uint8_t ip_a = (p->vpn_ip >> 24) & 0xFF;
+        uint8_t ip_b = (p->vpn_ip >> 16) & 0xFF;
+        uint8_t ip_c = (p->vpn_ip >> 8) & 0xFF;
+        uint8_t ip_d = p->vpn_ip & 0xFF;
+        IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
+        IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
 
         /* Leave the endpoint BLANK: data output goes via DERP until DISCO
          * validates a direct path (Tailscale semantics). Pre-installing
@@ -703,15 +1220,38 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         wg_peer.keep_alive = 25;
 
+#ifdef CONFIG_ML_WG_TS_PERSIST
+        /* Restore the greatest handshake timestamp seen from this peer, so an
+         * initiation captured before the last reboot or before this
+         * (re-)install (VPN IP change, eviction, sweep and re-add) can't be
+         * replayed (GHSA-7grw-r329-8g8c, release audit I2). Every
+         * wireguardif_remove_peer() here first saves the pending value with
+         * ml_wg_ts_nvs_poll(). Timestamps from before 2020 (peer clock never
+         * set) are not saved, so such a peer still starts from zero. */
+        if (ml_wg_ts_nvs_load(p->public_key, wg_peer.greatest_timestamp)) {
+            ESP_LOGD(TAG, "Restored handshake timestamp for %s", p->hostname);
+        }
+        wg_peer.remote_initiation_accepted = wg_initiation_accepted_cb;
+#else
+        /* greatest_timestamp starts at zero on every (re-)install (VPN IP
+         * change, key rotation, eviction, sweep and re-add) and on every
+         * reboot, so one captured initiation from this peer could be
+         * replayed once each time to move the endpoint until real traffic or
+         * DISCO moves it back (release audit I2). CONFIG_ML_WG_TS_PERSIST
+         * closes this. */
+#endif
         u8_t wg_peer_idx = WIREGUARDIF_INVALID_INDEX;
         err_t wg_err = wireguardif_add_peer(netif, &wg_peer, &wg_peer_idx);
 
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
-            wg_program_peer_route(ml, p);
+            wg_peer_sync_ip6(ml, p);
+            if (ml->exit_node_ip != 0 && p->vpn_ip == ml->exit_node_ip) {
+                wg_add_fallback_route(ml, p);
+            }
 
             /* Verify the WG internal peer key matches what we passed */
-            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+            struct wireguard_device *dev = wg_mgr_device(netif);
             if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
                 struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
                 bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
@@ -759,7 +1299,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             last_burst_ms = add_now;
         }
         if (burst_count < 5) {
-            disco_send_ping_to_peer(ml, idx, true);
+            disco_ping_round(ml, idx, true);
             burst_count++;
         }
     }
@@ -768,11 +1308,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     if (ml->peer_cb) {
         microlink_peer_info_t info = {
             .vpn_ip = p->vpn_ip,
-            .online = true,
+            .online = p->online,
             .direct_path = false,
         };
-        memcpy(info.hostname, p->hostname, sizeof(info.hostname) - 1);
-        info.hostname[sizeof(info.hostname) - 1] = '\0';
+        strncpy(info.hostname, p->hostname, sizeof(info.hostname) - 1);
         memcpy(info.public_key, p->public_key, 32);
         ml->peer_cb(ml, &info, ml->peer_cb_data);
     }
@@ -780,24 +1319,33 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     return idx;
 }
 
-static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
-    int idx = find_peer_by_key(ml, update->public_key);
-    if (idx < 0) return;
+/* Fully forget a peer: WireGuard slot, NVS cache entry, pending probes. */
+static void remove_peer_idx(microlink_t *ml, int idx) {
+    ml_peer_t *p = &ml->peers[idx];
+    if (ml->wg_netif && p->wg_peer_index >= 0) {
+        /* Capture a pending handshake timestamp before the slot is freed. The
+         * saved value is kept (not removed with the NVS cache entry) so the peer
+         * stays protected if it rejoins with the same key. */
+        ml_wg_ts_nvs_poll(ml, false);
+        wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index);
+    }
+    p->wg_peer_index = -1;
+    ml_peer_nvs_remove(p->public_key);
 
-    /* Remove from wireguard-lwip */
-    if (ml->wg_netif && ml->peers[idx].wg_peer_index >= 0) {
-        struct netif *netif = (struct netif *)ml->wg_netif;
-        wireguardif_remove_peer(netif, (u8_t)ml->peers[idx].wg_peer_index);
+    /* Pending probes keep a peer index; don't let a late pong for this peer
+     * update whichever peer reuses the slot. */
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (pending_probes[i].active && pending_probes[i].peer_index == idx) {
+            pending_probes[i].active = false;
+        }
     }
 
     char ip_str[16];
-    microlink_ip_to_str(ml->peers[idx].vpn_ip, ip_str);
-    ESP_LOGI(TAG, "Peer removed: %s (%s)", ml->peers[idx].hostname, ip_str);
+    microlink_ip_to_str(p->vpn_ip, ip_str);
+    ESP_LOGI(TAG, "Peer removed: %s (%s)", p->hostname, ip_str);
 
-    /* Drop the NVS cache entry too, or the peer resurrects at next boot. */
-    ml_peer_nvs_remove(ml->peers[idx].public_key);
-
-    ml->peers[idx].active = false;
+    memset(p, 0, sizeof(*p));
+    p->wg_peer_index = -1;
 
     /* Compact peer_count */
     while (ml->peer_count > 0 && !ml->peers[ml->peer_count - 1].active) {
@@ -805,8 +1353,181 @@ static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 }
 
+static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
+    int idx = update->node_id ? find_peer_by_node_id(ml, update->node_id) : -1;
+    if (idx < 0 && update->key_valid) {
+        idx = find_peer_by_key(ml, update->public_key);
+    }
+    if (idx >= 0) {
+        remove_peer_idx(ml, idx);
+    }
+}
+
+static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
+    int idx = update->node_id ? find_peer_by_node_id(ml, update->node_id) : -1;
+    if (idx < 0 && update->key_valid && update->node_id == 0) {
+        idx = find_peer_by_key(ml, update->public_key);
+    }
+    if (idx < 0) return;
+    ml_peer_t *p = &ml->peers[idx];
+
+    if (update->key_valid && memcmp(p->public_key, update->public_key, 32) != 0) {
+        /* Node key rotated: the WireGuard peer must be re-created under the
+         * new key (the old key must stop being accepted). */
+        ml_peer_update_t *re = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+        if (!re) return;
+        re->action = ML_PEER_ADD;
+        re->node_id = p->node_id;
+        re->netmap_gen = p->netmap_gen;
+        re->vpn_ip = p->vpn_ip;
+        memcpy(re->public_key, update->public_key, 32);
+        re->key_valid = true;
+        memcpy(re->disco_key, update->disco_valid ? update->disco_key : p->disco_key, 32);
+        re->disco_valid = true;
+        strlcpy(re->hostname, p->hostname, sizeof(re->hostname));
+        re->derp_region = update->derp_region > 0 ? update->derp_region : p->derp_region;
+        re->online = update->online_valid ? update->online : p->online;
+        re->online_valid = true;
+        const ml_peer_update_t *src_eps = update->endpoint_count > 0 ? update : NULL;
+        re->endpoint_count = src_eps ? src_eps->endpoint_count : p->endpoint_count;
+        for (int i = 0; i < re->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+            re->endpoints[i].ip = src_eps ? src_eps->endpoints[i].ip : p->endpoints[i].ip;
+            re->endpoints[i].port = src_eps ? src_eps->endpoints[i].port : p->endpoints[i].port;
+            re->endpoints[i].is_ipv6 = src_eps ? src_eps->endpoints[i].is_ipv6 : p->endpoints[i].is_ipv6;
+        }
+        ESP_LOGI(TAG, "Peer %s rotated its node key, re-installing", p->hostname);
+        remove_peer_idx(ml, idx);
+        add_peer(ml, re);
+        free(re);
+        return;
+    }
+
+    if (update->disco_valid && memcmp(p->disco_key, update->disco_key, 32) != 0) {
+        memcpy(p->disco_key, update->disco_key, 32);
+        p->has_direct_path = false;
+        p->trust_until_ms = 0;
+    }
+    merge_endpoints(p, update);
+    if (update->derp_region > 0) {
+        p->derp_region = update->derp_region;
+    }
+    if (update->online_valid) {
+        p->online = update->online;
+    }
+    ESP_LOGD(TAG, "Peer patched: %s (eps=%d derp=%d online=%d)",
+             p->hostname, p->endpoint_count, p->derp_region, p->online);
+}
+
+/* End of a full peer list: anything not listed in this generation was removed
+ * or revoked on the control plane (or is a stale NVS-cached peer). */
+static void sweep_stale_peers(microlink_t *ml, uint32_t gen) {
+    int removed = 0;
+    for (int i = 0; i < ml->peer_count; i++) {
+        if (ml->peers[i].active && ml->peers[i].netmap_gen != gen) {
+            remove_peer_idx(ml, i);
+            removed++;
+        }
+    }
+    if (removed) {
+        ESP_LOGI(TAG, "Removed %d peer(s) no longer in the netmap", removed);
+    }
+}
+
+/* Re-install a peer's WireGuard slot from scratch with its own allowed IPs
+ * only. wireguard-lwip has no call to remove a single allowed IP, so this is
+ * how a peer loses the 0.0.0.0/0 fallback route. It goes through the same
+ * full add_peer() path as a VPN IP change, so the WireGuard session and the
+ * DISCO state are reset and rebuilt on demand. */
+static void wg_reinstall_peer(microlink_t *ml, int idx) {
+    ml_peer_t *p = &ml->peers[idx];
+    ml_peer_update_t *u = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+    if (!u) return;
+    u->action = ML_PEER_ADD;
+    u->node_id = p->node_id;
+    u->netmap_gen = p->netmap_gen;
+    u->key_valid = true;
+    u->disco_valid = true;
+    u->vpn_ip = p->vpn_ip;
+    u->has_ip6 = p->has_ip6;
+    memcpy(u->vpn_ip6, p->vpn_ip6, sizeof(u->vpn_ip6));
+    memcpy(u->public_key, p->public_key, 32);
+    memcpy(u->disco_key, p->disco_key, 32);
+    strlcpy(u->hostname, p->hostname, sizeof(u->hostname));
+    u->derp_region = p->derp_region;
+    u->endpoint_count = p->endpoint_count;
+    for (int i = 0; i < p->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+        u->endpoints[i].ip = p->endpoints[i].ip;
+        u->endpoints[i].port = p->endpoints[i].port;
+        u->endpoints[i].is_ipv6 = p->endpoints[i].is_ipv6;
+    }
+    u->online = p->online;
+    u->online_valid = true;
+
+    if (ml->wg_netif && p->wg_peer_index >= 0) {
+        /* Capture a pending handshake timestamp; add_peer() restores it */
+        ml_wg_ts_nvs_poll(ml, false);
+        wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index);
+    }
+    p->wg_peer_index = -1;
+    add_peer(ml, u);
+    free(u);
+}
+
+/* Designate (or clear, if peer_vpn_ip == 0) the tailnet-range fallback peer.
+ * Deliberately does NOT widen the WG netif's own netmask -- it stays at the
+ * tailnet /10 always (set once in wg_init_interface()), so only destinations
+ * actually inside the tailnet CGNAT range ever route through WireGuard at
+ * all. Only the designated peer gains a 0.0.0.0/0 allowed IP, making it a
+ * fallback route within that range for peers not in our own table --
+ * general internet-bound traffic is never affected either way. A peer that
+ * is not in the table yet gets the route when add_peer() installs it. */
+static void wg_apply_exit_node(microlink_t *ml, uint32_t peer_vpn_ip) {
+    uint32_t old_ip = ml->exit_node_ip;
+    ml->exit_node_ip = peer_vpn_ip;
+
+    char ip_str[16];
+    bool moved = false;
+    if (peer_vpn_ip != 0) {
+        microlink_ip_to_str(peer_vpn_ip, ip_str);
+        ESP_LOGI(TAG, "Applying tailnet-range fallback route via %s", ip_str);
+        int idx = find_peer_by_ip(ml, peer_vpn_ip);
+        if (idx >= 0) {
+            moved = wg_add_fallback_route(ml, &ml->peers[idx]);
+        }
+    } else {
+        ESP_LOGI(TAG, "Clearing tailnet-range fallback route");
+    }
+
+    /* Adding 0.0.0.0/0 to the new peer already took it from the old one.
+     * Otherwise (cleared, or the new peer is not installed yet) the old
+     * peer still holds it and must be re-installed without it. */
+    if (old_ip != 0 && old_ip != peer_vpn_ip && !moved) {
+        int old_idx = find_peer_by_ip(ml, old_ip);
+        if (old_idx >= 0 && ml->peers[old_idx].wg_peer_index >= 0) {
+            wg_reinstall_peer(ml, old_idx);
+        }
+    }
+
+    /* The 0.0.0.0/0 allowed IP only makes the peer a fallback route -- it
+     * does NOT by itself establish a WireGuard session with it. Our own
+     * TCP/UDP API paths (ml_tcp.c/ml_udp.c) ask wg_mgr for a handshake
+     * before sending; a fallback-routed packet for some OTHER peer does not
+     * go through that path, so if the fallback peer has never handshaken
+     * with us -- e.g. it's only reachable via DERP, where no direct-pong
+     * handshake kick ever fires -- no session ever forms and any packet
+     * relying on the fallback route silently dies inside wireguard-lwip.
+     * Explicitly kick a handshake (DERP + direct-if-known) so the fallback
+     * peer actually has a live session. */
+    if (peer_vpn_ip != 0) {
+        wg_mgr_trigger_handshake(ml, peer_vpn_ip);
+    }
+}
+
 static void process_peer_updates(microlink_t *ml) {
     ml_peer_update_t *update;
+    /* One flash write for everything this drain changes in the peer cache
+     * (a full netmap of adds, a stale-peer sweep), not one per peer. */
+    ml_peer_nvs_batch_begin();
     while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) {
         if (!update) continue;
         switch (update->action) {
@@ -817,26 +1538,19 @@ static void process_peer_updates(microlink_t *ml) {
             remove_peer(ml, update);
             break;
         case ML_PEER_UPDATE_ENDPOINT:
-            /* Update endpoint/DERP for existing peer (delta patch) */
-            {
-                int idx = find_peer_by_key(ml, update->public_key);
-                if (idx >= 0) {
-                    ml_peer_t *p = &ml->peers[idx];
-                    if (update->endpoint_count > 0) {
-                        p->endpoint_count = update->endpoint_count;
-                        for (int i = 0; i < update->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
-                            p->endpoints[i].ip = update->endpoints[i].ip;
-                            p->endpoints[i].port = update->endpoints[i].port;
-                            p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
-                        }
-                    }
-                    if (update->derp_region > 0) {
-                        p->derp_region = update->derp_region;
-                    }
-                    ESP_LOGI(TAG, "Peer patched: %s (eps=%d derp=%d)",
-                             p->hostname, p->endpoint_count, p->derp_region);
-                }
-            }
+            patch_peer(ml, update);
+            break;
+        case ML_PEER_SYNC_DONE:
+            sweep_stale_peers(ml, update->netmap_gen);
+            break;
+        case ML_PEER_REQ_HANDSHAKE:
+            wg_mgr_trigger_handshake(ml, update->vpn_ip);
+            wg_mgr_send_cmm(ml, update->vpn_ip);
+            break;
+        case ML_PEER_REQ_CMM_ALL:
+            /* (Re)start from the first slot; cmm_sweep_step() paces it. */
+            ml->cmm_sweep_active = true;
+            ml->cmm_sweep_next = 0;
             break;
         case ML_PEER_SET_EXIT_NODE:
             wg_apply_exit_node(ml, update->vpn_ip);
@@ -844,13 +1558,66 @@ static void process_peer_updates(microlink_t *ml) {
         }
         free(update);
     }
+    ml_peer_nvs_batch_end();
+}
+
+/* Paced CallMeMaybe sweep for ML_PEER_REQ_CMM_ALL: one peer per 50 ms so a
+ * large tailnet does not overflow the 16-deep DERP TX queue (each CMM is a
+ * non-blocking enqueue). This used to run inline in microlink_udp_create()
+ * on the application task, reading peers[] without owning it and blocking
+ * the caller for 50 ms per peer. */
+#define ML_CMM_SWEEP_INTERVAL_MS 50
+
+static void cmm_sweep_step(microlink_t *ml) {
+    if (!ml->cmm_sweep_active) return;
+    if (ml_at_socket_is_ready()) {  /* cellular: CMM useless (see wg_mgr_send_cmm) */
+        ml->cmm_sweep_active = false;
+        return;
+    }
+    uint64_t now = ml_get_time_ms();
+    if (now - ml->cmm_sweep_last_ms < ML_CMM_SWEEP_INTERVAL_MS) return;
+
+    while (ml->cmm_sweep_next < ml->peer_count &&
+           !ml->peers[ml->cmm_sweep_next].active) {
+        ml->cmm_sweep_next++;
+    }
+    if (ml->cmm_sweep_next >= ml->peer_count) {
+        ml->cmm_sweep_active = false;
+        return;
+    }
+    disco_send_call_me_maybe(ml, ml->cmm_sweep_next++);
+    ml->cmm_sweep_last_ms = now;
+}
+
+esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
+    if (!ml || !ml->peer_update_queue) return ESP_ERR_INVALID_STATE;
+    if (action != ML_PEER_REQ_HANDSHAKE && action != ML_PEER_REQ_CMM_ALL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ml_peer_update_t *req = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+    if (!req) return ESP_ERR_NO_MEM;
+    req->action = action;
+    req->vpn_ip = vpn_ip;
+    /* Never block the caller: a full queue means wg_mgr is already busy
+     * applying a large MapResponse, and the request is only a nudge. */
+    if (xQueueSend(ml->peer_update_queue, &req, 0) != pdTRUE) {
+        free(req);
+        return ESP_ERR_TIMEOUT;
+    }
+    ml_wg_mgr_wake(ml);
+    return ESP_OK;
 }
 
 /* ============================================================================
  * DISCO Protocol
  * ========================================================================== */
 
-static void disco_build_ping(microlink_t *ml, int peer_idx,
+/* dest_ip/dest_port: the single address this ping is sent to (host byte
+ * order), or 0/0 when sent via DERP. Recorded in the probe so that a PONG only
+ * proves a direct path to the exact address we pinged (Tailscale: one txid per
+ * endpoint, handlePongConnLocked uses the ping's destination sp.to). */
+static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
+                               uint32_t dest_ip, uint16_t dest_port,
                                uint8_t *out, size_t *out_len) {
     ml_peer_t *p = &ml->peers[peer_idx];
 
@@ -871,8 +1638,10 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
 
     /* Encrypt with NaCl box: our disco private key -> peer's disco public key */
     uint8_t ciphertext[46 + NACL_BOX_MACBYTES];
-    nacl_box(ciphertext, plaintext, sizeof(plaintext), nonce,
-             p->disco_key, ml->disco_private_key);
+    uint8_t disco_shared[32];
+    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
+                     disco_shared);
 
     /* Build packet: magic(6) + our_disco_pubkey(32) + nonce(24) + ciphertext(62) = 124 bytes */
     size_t pos = 0;
@@ -882,24 +1651,35 @@ static void disco_build_ping(microlink_t *ml, int peer_idx,
     memcpy(out + pos, ciphertext, sizeof(ciphertext)); pos += sizeof(ciphertext);
     *out_len = pos;
 
-    /* Track pending probe */
-    bool registered = false;
+    /* Track pending probe. A full table evicts the oldest probe rather than
+     * dropping this one: dropping the new probe left a heartbeat pong
+     * unmatched, trust expired and the peer flapped to DERP and back, while
+     * the oldest probe is the one least likely to still be answered. */
+    int slot = -1;
+    int oldest = 0;
     for (int i = 0; i < MAX_PENDING_PROBES; i++) {
         if (!pending_probes[i].active) {
-            memcpy(pending_probes[i].txid, txid, DISCO_TXID_LEN);
-            pending_probes[i].peer_index = peer_idx;
-            pending_probes[i].sent_ms = ml_get_time_ms();
-            pending_probes[i].active = true;
-            registered = true;
-            ESP_LOGI(TAG, "Probe registered slot=%d peer=%s txid=%02x%02x%02x%02x",
-                     i, p->hostname, txid[0], txid[1], txid[2], txid[3]);
+            slot = i;
             break;
         }
+        if (pending_probes[i].sent_ms < pending_probes[oldest].sent_ms) {
+            oldest = i;
+        }
     }
-    if (!registered) {
-        ESP_LOGW(TAG, "DISCO probe table full (%d slots), pong will be unmatched",
+    if (slot < 0) {
+        slot = oldest;
+        ESP_LOGD(TAG, "DISCO probe table full (%d slots), evicting the oldest probe",
                  MAX_PENDING_PROBES);
     }
+    memcpy(pending_probes[slot].txid, txid, DISCO_TXID_LEN);
+    pending_probes[slot].peer_index = peer_idx;
+    pending_probes[slot].dest_ip = dest_ip;
+    pending_probes[slot].dest_port = dest_port;
+    pending_probes[slot].sent_ms = ml_get_time_ms();
+    pending_probes[slot].round = round;
+    pending_probes[slot].active = true;
+    ESP_LOGD(TAG, "Probe registered slot=%d peer=%s txid=%02x%02x%02x%02x",
+             slot, p->hostname, txid[0], txid[1], txid[2], txid[3]);
 }
 
 static void disco_build_pong(microlink_t *ml, int peer_idx,
@@ -932,8 +1712,10 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
 
     /* Encrypt */
     uint8_t ciphertext[32 + NACL_BOX_MACBYTES];
-    nacl_box(ciphertext, plaintext, sizeof(plaintext), nonce,
-             p->disco_key, ml->disco_private_key);
+    uint8_t disco_shared[32];
+    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
+                     disco_shared);
 
     /* Build packet */
     size_t pos = 0;
@@ -944,69 +1726,108 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
     *out_len = pos;
 }
 
-static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
+/* Ports real Tailscale's endpoint.go sendDiscoPingsLocked()/handleCallMeMaybe()
+ * pattern: ping tracking lives per (peer, known-endpoint) - p->endpoints[i].last_ping_ms,
+ * the equivalent of endpointState.lastPing - rather than a single per-peer
+ * timestamp gating an unconditional "ping every known address" fan-out.
+ * `force` bypasses the per-endpoint gate for every endpoint this round
+ * (matching handleCallMeMaybe() explicitly zeroing lastPing before its own
+ * sendDiscoPingsLocked() call), so a single round can never send more than
+ * one probe to an address that was already pinged within
+ * ML_DISCO_PING_INTERVAL_MS, no matter how many times this is called back
+ * to back - the actual bug (multiple independent probe-table registrations
+ * per address per incoming CallMeMaybe) this replaces.
+ *
+ * SECURITY: every destination gets its own ping (own txid), like Tailscale.
+ * A PONG's outer UDP source is not authenticated, so process_disco_pong()
+ * only accepts a direct path if the PONG returns from the exact address that
+ * txid was sent to. Sharing one txid across destinations let an on-path
+ * attacker re-send a captured PONG from its own address and become the
+ * peer's "direct path". */
+static void disco_ping_round(microlink_t *ml, int peer_idx, bool force) {
     ml_peer_t *p = &ml->peers[peer_idx];
     uint64_t now = ml_get_time_ms();
 
-    /* Rate limit: don't ping more often than DISCO_PING_INTERVAL_MS (skip if forced) */
-    if (!force && now - p->last_ping_sent_ms < ML_DISCO_PING_INTERVAL_MS) {
-        return;
+    bool eligible[ML_MAX_ENDPOINTS] = {0};
+    bool any_eligible = false;
+    bool best_is_known_endpoint = false;
+    for (int i = 0; i < p->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+        if (p->endpoints[i].is_ipv6 || p->endpoints[i].ip == 0) continue;
+        /* MapResponse and NVS endpoints get the same filter as CallMeMaybe
+         * ones: never probe tunnel-internal (100.64/10 would be routed into
+         * the WG netif), loopback, link-local, multicast or broadcast
+         * addresses. A pong from one would set a direct path that
+         * wireguardif refuses to use. */
+        if (!wg_endpoint_ip4_is_valid_underlay(p->endpoints[i].ip)) continue;
+        if (p->endpoints[i].ip == p->best_ip && p->endpoints[i].port == p->best_port) {
+            best_is_known_endpoint = true;
+        }
+        if (force || p->endpoints[i].last_ping_ms == 0 ||
+            now - p->endpoints[i].last_ping_ms >= ML_DISCO_PING_INTERVAL_MS) {
+            eligible[i] = true;
+            any_eligible = true;
+        }
+    }
+
+    /* best_ip/port is normally already one of the endpoints above (learned
+     * from a successful pong to a known address). If it isn't - e.g. a
+     * NAT-mapped port only discovered via the pong itself - gate it off the
+     * peer-level last_ping_sent_ms instead, same as this function did before
+     * per-endpoint tracking existed. */
+    bool best_eligible = false;
+    if (!best_is_known_endpoint && p->has_direct_path && p->best_ip != 0 && p->best_port != 0 &&
+        wg_endpoint_ip4_is_valid_underlay(p->best_ip)) {
+        best_eligible = force || now - p->last_ping_sent_ms >= ML_DISCO_PING_INTERVAL_MS;
+        if (best_eligible) any_eligible = true;
+    }
+
+    if (!any_eligible) {
+        return;  /* Every known destination was pinged too recently this round - nothing to do */
     }
 
     uint8_t pkt[256];
     size_t pkt_len = 0;
-    disco_build_ping(ml, peer_idx, pkt, &pkt_len);
-
-    if (pkt_len == 0) return;
+    uint32_t round = disco_new_round();
 
     bool direct_sent = false;
+    bool has_udp = disco_has_udp_path(ml);
 
-    /* If we have a known working direct path, send there FIRST.
-     * This is critical for heartbeat pings to renew trust_until_ms.
-     * A DERP pong would arrive with via_derp=true and NOT renew trust. */
-    if (p->has_direct_path && p->best_ip != 0 && p->best_port != 0) {
-        disco_udp_sendto(ml, pkt, pkt_len, p->best_ip, p->best_port);
-        direct_sent = true;
-    }
-
-    /* Also try direct UDP to all known endpoints from MapResponse */
-    {
-        bool has_udp = disco_has_udp_path(ml);
-        if (has_udp) {
-            for (int i = 0; i < p->endpoint_count; i++) {
-                if (!p->endpoints[i].is_ipv6 && p->endpoints[i].ip != 0) {
-                    /* Skip if same as best_ip (already sent) */
-                    if (p->endpoints[i].ip == p->best_ip &&
-                        p->endpoints[i].port == p->best_port) continue;
-                    int ret = disco_udp_sendto(ml, pkt, pkt_len, p->endpoints[i].ip, p->endpoints[i].port);
-                    if (!direct_sent) {  /* Log only first direct send per peer */
-                        ESP_LOGI(TAG, "  direct probe -> %d.%d.%d.%d:%d (%d eps, ret=%d)",
-                                 (int)((p->endpoints[i].ip >> 24) & 0xFF),
-                                 (int)((p->endpoints[i].ip >> 16) & 0xFF),
-                                 (int)((p->endpoints[i].ip >> 8) & 0xFF),
-                                 (int)(p->endpoints[i].ip & 0xFF),
-                                 (int)p->endpoints[i].port,
-                                 p->endpoint_count, ret);
-                    }
-                    direct_sent = true;
-                }
+    if (has_udp) {
+        if (best_eligible) {
+            disco_build_ping(ml, peer_idx, round, p->best_ip, p->best_port, pkt, &pkt_len);
+            disco_udp_sendto(ml, pkt, pkt_len, p->best_ip, p->best_port);
+            direct_sent = true;
+        }
+        p->last_full_ping_ms = now;
+        for (int i = 0; i < p->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+            if (!eligible[i]) continue;  /* also skips IPv6, 0 and non-underlay */
+            disco_build_ping(ml, peer_idx, round, p->endpoints[i].ip, p->endpoints[i].port, pkt, &pkt_len);
+            int ret = disco_udp_sendto(ml, pkt, pkt_len, p->endpoints[i].ip, p->endpoints[i].port);
+            p->endpoints[i].last_ping_ms = now;
+            if (!direct_sent) {  /* Log only first direct send per peer */
+                ESP_LOGD(TAG, "  direct probe -> %d.%d.%d.%d:%d (%d eps, ret=%d)",
+                         (int)((p->endpoints[i].ip >> 24) & 0xFF),
+                         (int)((p->endpoints[i].ip >> 16) & 0xFF),
+                         (int)((p->endpoints[i].ip >> 8) & 0xFF),
+                         (int)(p->endpoints[i].ip & 0xFF),
+                         (int)p->endpoints[i].port,
+                         p->endpoint_count, ret);
             }
+            direct_sent = true;
         }
-        if (!has_udp) {
-            ESP_LOGW(TAG, "  no UDP path for %s (sock4=%d)", p->hostname, ml->disco_sock4);
-        } else if (!direct_sent && p->endpoint_count > 0) {
-            ESP_LOGW(TAG, "  %s: %d eps but none usable (all IPv6?)", p->hostname, p->endpoint_count);
-        }
+    } else if (p->endpoint_count > 0) {
+        ESP_LOGW(TAG, "  no UDP path for %s (sock4=%d)", p->hostname, ml->disco_sock4);
     }
 
     /* Send via DERP as fallback (or always for initial probes).
      * Skip DERP for heartbeat pings when direct path is active to avoid
      * DERP pong stealing the probe match from the direct pong. */
     if (!p->has_direct_path || !direct_sent) {
+        disco_build_ping(ml, peer_idx, round, 0, 0, pkt, &pkt_len);
         ml_derp_queue_send(ml, p->public_key, pkt, pkt_len);
-        ESP_LOGI(TAG, "DISCO PING -> %s via DERP", p->hostname);
+        ESP_LOGD(TAG, "DISCO PING -> %s via DERP", p->hostname);
     } else {
-        ESP_LOGI(TAG, "DISCO PING -> %s via direct %d.%d.%d.%d:%d",
+        ESP_LOGD(TAG, "DISCO PING -> %s via direct %d.%d.%d.%d:%d",
                  p->hostname,
                  (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
                  (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
@@ -1014,6 +1835,34 @@ static void disco_send_ping_to_peer(microlink_t *ml, int peer_idx, bool force) {
     }
 
     p->last_ping_sent_ms = now;
+}
+
+/* Heartbeat on a trusted direct path: ping only the best path, like
+ * Tailscale's heartbeat. Fanning out to every endpoint each heartbeat filled
+ * the probe table (unreachable endpoints hold a slot for the full timeout). */
+static void disco_ping_best(microlink_t *ml, int peer_idx) {
+    ml_peer_t *p = &ml->peers[peer_idx];
+    if (!disco_has_udp_path(ml) || p->best_ip == 0 || p->best_port == 0) {
+        disco_ping_round(ml, peer_idx, true);
+        return;
+    }
+    uint64_t now = ml_get_time_ms();
+    uint8_t pkt[256];
+    size_t pkt_len = 0;
+    disco_build_ping(ml, peer_idx, disco_new_round(), p->best_ip, p->best_port, pkt, &pkt_len);
+    disco_udp_sendto(ml, pkt, pkt_len, p->best_ip, p->best_port);
+    for (int i = 0; i < p->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
+        if (!p->endpoints[i].is_ipv6 && p->endpoints[i].ip == p->best_ip &&
+            p->endpoints[i].port == p->best_port) {
+            p->endpoints[i].last_ping_ms = now;
+        }
+    }
+    p->last_ping_sent_ms = now;
+    ESP_LOGD(TAG, "DISCO heartbeat -> %s via direct %d.%d.%d.%d:%d",
+             p->hostname,
+             (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
+             (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
+             (int)p->best_port);
 }
 
 static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
@@ -1033,7 +1882,7 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
 
     ml_peer_t *p = &ml->peers[peer_idx];
 
-    ESP_LOGI(TAG, "DISCO PING from %s (via %s)",
+    ESP_LOGD(TAG, "DISCO PING from %s (via %s)",
              p->hostname, pkt->via_derp ? "DERP" : "direct");
 
     /* Rate-limit PONG replies once a direct path is already trusted --
@@ -1064,8 +1913,10 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
 
     bool direct_sent = false;
 
-    /* 1. Direct reply to PING source (if it was direct UDP) */
-    if (!pkt->via_derp && pkt->src_ip != 0 && pkt->src_port != 0) {
+    /* 1. Direct reply to PING source (if it was direct UDP). Every direct
+     * destination below passes the underlay filter (see disco_ping_round). */
+    if (!pkt->via_derp && pkt->src_ip != 0 && pkt->src_port != 0 &&
+        wg_endpoint_ip4_is_valid_underlay(pkt->src_ip)) {
         disco_udp_sendto(ml, pong, pong_len, pkt->src_ip, pkt->src_port);
         direct_sent = true;
     }
@@ -1074,7 +1925,7 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
     if (disco_has_udp_path(ml)) {
         for (int i = 0; i < p->endpoint_count; i++) {
             if (p->endpoints[i].is_ipv6 || p->endpoints[i].ip == 0) continue;
-            if (!is_lan_ip(p->endpoints[i].ip)) continue;
+            if (!is_lan_ip(p->endpoints[i].ip)) continue;   /* LAN ranges are valid underlay */
             /* Skip if this is the same as the ping source (already sent) */
             if (p->endpoints[i].ip == pkt->src_ip &&
                 p->endpoints[i].port == pkt->src_port) continue;
@@ -1088,6 +1939,7 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
             for (int i = 0; i < p->endpoint_count; i++) {
                 if (p->endpoints[i].is_ipv6 || p->endpoints[i].ip == 0) continue;
                 if (is_lan_ip(p->endpoints[i].ip)) continue;
+                if (!wg_endpoint_ip4_is_valid_underlay(p->endpoints[i].ip)) continue;
 
                 disco_udp_sendto(ml, pong, pong_len, p->endpoints[i].ip, p->endpoints[i].port);
                 direct_sent = true;
@@ -1099,8 +1951,180 @@ static void process_disco_ping(microlink_t *ml, const ml_rx_packet_t *pkt,
     /* 3. ALWAYS send via DERP (guaranteed delivery, even if direct worked) */
     ml_derp_queue_send(ml, p->public_key, pong, pong_len);
 
-    ESP_LOGI(TAG, "PONG sent to %s (direct=%s, DERP=yes)",
+    ESP_LOGD(TAG, "PONG sent to %s (direct=%s, DERP=yes)",
              p->hostname, direct_sent ? "yes" : "no");
+}
+
+/* Is direct path a (a_ip, a_rtt) better than the current best b? Modelled on
+ * Tailscale's betterAddr() (endpoint.go), IPv4 only: a private (LAN) address
+ * earns 20 points, and the faster path earns its relative latency gain in
+ * percent. Equal scores, gains of a point or less and latency differences
+ * within DISCO_RTT_NOISE_MS keep the current path (hysteresis), so two
+ * equivalent addresses don't take turns being "best". */
+static bool disco_path_better(uint32_t a_ip, uint32_t a_rtt, uint32_t b_ip, uint32_t b_rtt) {
+    int a = 0, b = 0;
+    if (is_lan_ip(a_ip)) a += 20;
+    if (is_lan_ip(b_ip)) b += 20;
+    if (a_rtt + DISCO_RTT_NOISE_MS <= b_rtt) {
+        a += 100 - (int)(((uint64_t)a_rtt * 100) / b_rtt);
+    } else if (b_rtt + DISCO_RTT_NOISE_MS <= a_rtt) {
+        b += 100 - (int)(((uint64_t)b_rtt * 100) / a_rtt);
+    }
+    if (a <= 1 && b == 0) return false;
+    return a > b;
+}
+
+/* Point the peer's WireGuard endpoint at its (new or re-confirmed) best
+ * direct path. With a session up this only roams the endpoint, like
+ * magicsock moving its bestAddr (wireguardif_set_endpoint() never starts a
+ * handshake): a handshake per path change cost two X25519 per heartbeat on
+ * a peer reachable at two addresses. Without a session it kicks a
+ * (rate-limited) handshake. */
+static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched, uint64_t now) {
+    if (!ml->wg_netif || p->wg_peer_index < 0) return;
+    struct netif *netif = (struct netif *)ml->wg_netif;
+    u8_t wg_idx = (u8_t)p->wg_peer_index;
+
+    ip_addr_t ep_ip;
+    IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
+    ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->best_ip));
+
+    ip_addr_t cur_ip = IPADDR4_INIT(0);   /* left untouched if the lookup fails */
+    u16_t cur_port = 0;
+    bool up = wireguardif_peer_is_up(netif, wg_idx, &cur_ip, &cur_port) == ERR_OK;
+    bool on_path = IP_IS_V4(&cur_ip) &&
+                   ip4_addr_get_u32(ip_2_ip4(&cur_ip)) == htonl(p->best_ip) &&
+                   cur_port == p->best_port;
+
+    err_t err;
+    if (up && !on_path) {
+        /* Always transmit to the DISCO-verified best path, like magicsock
+         * sending to bestAddr whatever address the peer's packets arrive
+         * from. update_peer_addr() roams peer->ip to the source of each
+         * authenticated packet; if that address dies while the best path
+         * keeps answering DISCO, leaving the endpoint there black-holed TX
+         * (keepalives and rekeys included) for minutes. set_endpoint() only
+         * moves the address, no handshake, so a peer that sends from another
+         * address just flips it back here once per heartbeat. */
+        err = wireguardif_set_endpoint(netif, wg_idx, &ep_ip, p->best_port);
+        if (err == ERR_OK && switched) {
+            ESP_LOGI(TAG, "WG endpoint SWITCHED to direct: %d.%d.%d.%d:%d for %s",
+                     (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
+                     (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
+                     (int)p->best_port, p->hostname);
+        } else if (err == ERR_OK) {
+            ESP_LOGD(TAG, "WG endpoint moved back to best path %d.%d.%d.%d:%d for %s",
+                     (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
+                     (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
+                     (int)p->best_port, p->hostname);
+        }
+    } else {
+        /* Session up on the best path already, or no session: keep
+         * connect_ip on the best path. */
+        err = wireguardif_update_endpoint(netif, wg_idx, &ep_ip, p->best_port);
+    }
+    if (err != ERR_OK) {
+        /* wireguardif refuses non-underlay addresses: don't keep trusting a
+         * path the data plane will never use. */
+        ESP_LOGW(TAG, "WG refused endpoint %d.%d.%d.%d:%d for %s (%d), dropping direct path",
+                 (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
+                 (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
+                 (int)p->best_port, p->hostname, err);
+        p->has_direct_path = false;
+        p->trust_until_ms = 0;
+        p->best_ip = 0;
+        p->best_port = 0;
+        return;
+    }
+    if (up) return;
+
+    ESP_LOGD(TAG, "WG endpoint stored (no session): %d.%d.%d.%d:%d for %s",
+             (int)((p->best_ip >> 24) & 0xFF), (int)((p->best_ip >> 16) & 0xFF),
+             (int)((p->best_ip >> 8) & 0xFF), (int)(p->best_ip & 0xFF),
+             (int)p->best_port, p->hostname);
+    /* This used to fire exactly one handshake init via a
+     * one-shot wireguardif_connect()-then-immediately-
+     * clear-active workaround, specifically to dodge
+     * wireguard_lwip retrying every 5s forever if the peer
+     * had us trimmed. That workaround had its own bug: if
+     * this single handshake-init packet was lost, the peer
+     * stayed stranded on DERP forever - the one-shot latch
+     * never reset and this branch never ran again for that
+     * peer, even on a later PONG re-offering the same
+     * direct path. Since wireguard_lwip itself now gives up
+     * after MAX_TIMER_HANDSHAKES attempts (~REKEY_ATTEMPT_TIME
+     * seconds, see wireguard.h), a plain wireguardif_connect()
+     * gets real, bounded retries instead of exactly one
+     * unretried shot. */
+    /* Without a gate this runs on EVERY direct
+     * pong (heartbeat = 3 s) while there is no session, and
+     * wireguardif_connect() resets handshake_attempts, so the
+     * new MAX_TIMER_HANDSHAKES cap never fires: a peer that
+     * answers DISCO but not WG gets an initiation every ~3 s
+     * forever. Only kick when wireguard_lwip isn't already
+     * retrying, and at most once per REKEY_ATTEMPT_TIME. */
+    struct wireguard_device *dev = wg_mgr_device(netif);
+    bool retrying = dev && p->wg_peer_index < WIREGUARD_MAX_PEERS &&
+                    dev->peers[p->wg_peer_index].active;
+    if (!retrying && (p->last_hs_kick_ms == 0 ||
+                      now - p->last_hs_kick_ms >= (uint64_t)REKEY_ATTEMPT_TIME * 1000)) {
+        p->last_hs_kick_ms = now;
+        wireguardif_connect(netif, wg_idx);
+        ESP_LOGI(TAG, "WG handshake initiated to %s (direct path discovered)", p->hostname);
+    }
+}
+
+/* A direct pong from exactly the address its probe was sent to. Each
+ * destination has its own txid (see disco_ping_round), so a peer answering on
+ * two addresses produces two matching pongs per round; the old code let the
+ * last one win and flipped best_ip (and forced a handshake) every heartbeat.
+ * Now the first pong of a round that is accepted wins and retires the rest of
+ * that round, and a different address only replaces the current best path if
+ * it is clearly better or the current one has stopped answering. */
+static void disco_handle_direct_pong(microlink_t *ml, int peer_idx, uint32_t round,
+                                     uint32_t ip, uint16_t port, uint32_t rtt_ms,
+                                     uint64_t now) {
+    ml_peer_t *p = &ml->peers[peer_idx];
+    bool is_best = (p->best_ip == ip && p->best_port == port);
+    bool switched = false;
+
+    if (!is_best) {
+        bool have_best = p->has_direct_path && p->best_ip != 0;
+        bool best_stale = now - p->best_pong_ms > 2 * (uint64_t)ml->t_disco_heartbeat_ms;
+        if (have_best && !best_stale &&
+            !disco_path_better(ip, rtt_ms, p->best_ip, p->best_rtt_ms)) {
+            /* Keep the current path. Its own probe from this round (if
+             * any) is still pending and refreshes trust when it answers. */
+            ESP_LOGD(TAG, "DISCO PONG for %s from %d.%d.%d.%d:%d (%lu ms) not better than best (%lu ms)",
+                     p->hostname,
+                     (int)((ip >> 24) & 0xFF), (int)((ip >> 16) & 0xFF),
+                     (int)((ip >> 8) & 0xFF), (int)(ip & 0xFF), (int)port,
+                     (unsigned long)rtt_ms, (unsigned long)p->best_rtt_ms);
+            return;
+        }
+        p->best_ip = ip;
+        p->best_port = port;
+        switched = true;
+    }
+    if (!p->has_direct_path) switched = true;
+    p->best_rtt_ms = rtt_ms;
+    p->best_pong_ms = now;
+    p->has_direct_path = true;
+    p->trust_until_ms = now + ML_DISCO_TRUST_DURATION_MS;
+    /* Direct path established -> reset the upgrade backoff so a later
+     * loss + re-probe starts fast again. */
+    p->upgrade_interval_ms = ML_DISCO_UPGRADE_INTERVAL_MS;
+
+    /* First accepted pong of the round wins: later replies to the same
+     * round are not compared against it. */
+    for (int j = 0; j < MAX_PENDING_PROBES; j++) {
+        if (pending_probes[j].active && pending_probes[j].peer_index == peer_idx &&
+            pending_probes[j].round == round) {
+            pending_probes[j].active = false;
+        }
+    }
+
+    disco_apply_direct_path(ml, p, switched, now);
 }
 
 static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
@@ -1126,120 +2150,37 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         ml_peer_t *p = &ml->peers[peer_idx];
         uint64_t rtt_ms = now - pending_probes[i].sent_ms;
 
-        ESP_LOGI(TAG, "DISCO PONG from %s: RTT=%llu ms (via %s)",
-                 p->hostname, (unsigned long long)rtt_ms,
+        /* The PONG must be boxed by the disco key of the peer we pinged. */
+        if (memcmp(sender_disco_key, p->disco_key, 32) != 0) {
+            ESP_LOGW(TAG, "DISCO PONG txid match but wrong disco key for %s, ignoring", p->hostname);
+            continue;
+        }
+
+        /* The outer UDP source of a PONG is NOT authenticated: only treat it as
+         * proof of a direct path if it came back from exactly the address this
+         * txid was sent to. */
+        bool path_ok = !pkt->via_derp && pending_probes[i].dest_ip != 0 &&
+                       pkt->src_ip == pending_probes[i].dest_ip &&
+                       pkt->src_port == pending_probes[i].dest_port;
+        if (!pkt->via_derp && !path_ok) {
+            ESP_LOGW(TAG, "DISCO PONG for %s from an address we did not ping, ignoring", p->hostname);
+            continue;
+        }
+
+        ESP_LOGD(TAG, "DISCO PONG from %s: RTT=%lu ms (via %s)",
+                 p->hostname, (unsigned long)rtt_ms,
                  pkt->via_derp ? "DERP" : "direct");
 
         p->last_pong_recv_ms = now;
-
-        /* If direct reply, update best path */
-        if (!pkt->via_derp && pkt->src_ip != 0) {
-            p->best_ip = pkt->src_ip;
-            p->best_port = pkt->src_port;
-            p->has_direct_path = true;
-            p->trust_until_ms = now + ML_DISCO_TRUST_DURATION_MS;
-            /* Direct path established -> reset the upgrade backoff so a later
-             * loss + re-probe starts fast again. */
-            p->upgrade_interval_ms = ML_DISCO_UPGRADE_INTERVAL_MS;
-
-            /* Update WireGuard endpoint to direct path.
-             * Always update the stored endpoint. Only force a handshake if we
-             * already have an active WG session (peer has us in their config).
-             * For idle peers, the next incoming initiation will use this endpoint. */
-            if (ml->wg_netif && p->wg_peer_index >= 0) {
-                struct netif *netif = (struct netif *)ml->wg_netif;
-                ip_addr_t ep_ip;
-                IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(pkt->src_ip));
-                wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                             &ep_ip, pkt->src_port);
-
-                /* Only call connect (forces handshake) if:
-                 * 1. Peer has an active WG session, AND
-                 * 2. The endpoint actually changed (avoid re-handshake on every heartbeat PONG) */
-                ip_addr_t cur_ip;
-                u16_t cur_port;
-                err_t is_up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index,
-                                                       &cur_ip, &cur_port);
-                if (is_up == ERR_OK) {
-                    /* Check if endpoint actually changed */
-                    uint32_t cur_ip_u32 = ip4_addr_get_u32(ip_2_ip4(&cur_ip));
-                    uint32_t new_ip_u32 = htonl(pkt->src_ip);
-                    if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
-                        /* NAT-rebind fix: a peer behind carrier-grade NAT can
-                         * flip its public port every 30-60s, generating a
-                         * steady stream of endpoint-changed PONGs. Unconditionally
-                         * re-handshaking on every flip stalls TX for the full
-                         * handshake RTT each time. wireguardif_update_endpoint()
-                         * above already retargeted peer->ip:port, and WireGuard
-                         * authenticates by key (not endpoint), so the existing
-                         * keypair still decrypts correctly from the new address.
-                         * Only force a fresh handshake when the encrypted data
-                         * path is ALSO stale (no RX in 5s) -- at that point the
-                         * keypair may genuinely be out of sync. */
-                        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-                        uint32_t last_rx_age_ms = 0xFFFFFFFF;
-                        if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
-                            struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
-                            if (wp->last_rx) {
-                                uint32_t now_wg = wireguard_sys_now();
-                                uint32_t age = now_wg - wp->last_rx;
-                                last_rx_age_ms = (age > 0x7FFFFFFFu) ? 0 : age;
-                            }
-                        }
-                        bool data_alive = (last_rx_age_ms < 5000);
-                        if (data_alive) {
-                            ESP_LOGI(TAG, "WG endpoint port flip (NAT-rebind) for %s; "
-                                          "data alive (last_rx=%ums), reusing keypair (no handshake)",
-                                     p->hostname, (unsigned)last_rx_age_ms);
-                        } else {
-                            wireguardif_connect(netif, (u8_t)p->wg_peer_index);
-                            ESP_LOGI(TAG, "WG endpoint SWITCHED to direct: %d.%d.%d.%d:%d for %s "
-                                          "(last_rx=%ums, forcing handshake)",
-                                     (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                                     (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                                     (int)pkt->src_port, p->hostname, (unsigned)last_rx_age_ms);
-                        }
-                    }
-                } else {
-                    ESP_LOGI(TAG, "WG endpoint stored (no session): %d.%d.%d.%d:%d for %s",
-                             (int)((pkt->src_ip >> 24) & 0xFF), (int)((pkt->src_ip >> 16) & 0xFF),
-                             (int)((pkt->src_ip >> 8) & 0xFF), (int)(pkt->src_ip & 0xFF),
-                             (int)pkt->src_port, p->hostname);
-                    /* Direct path discovered but no WG session yet. Fire a
-                     * handshake init via direct UDP, rate-limited so a
-                     * dropped or unanswered init gets another try every
-                     * INITIAL_HANDSHAKE_RETRY_MS instead of leaving the peer
-                     * permanently un-sessioned after a single lost attempt. */
-#define INITIAL_HANDSHAKE_RETRY_MS 30000ULL
-                    bool first_try = (p->last_init_handshake_ms == 0);
-                    bool retry_due = !first_try &&
-                        (now - p->last_init_handshake_ms > INITIAL_HANDSHAKE_RETRY_MS);
-                    if (first_try || retry_due) {
-                        p->last_init_handshake_ms = now;
-                        /* Store endpoint so wireguardif_connect sends to it */
-                        wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                                     &ep_ip, pkt->src_port);
-                        /* Fire the handshake init via wireguardif_connect().
-                         * Do NOT clear peer->active afterward: active is not a
-                         * "retry switch", it's the master gate wireguardif.c
-                         * checks before a peer may initiate a session at all.
-                         * Clearing it here meant no session could ever be
-                         * established with this peer — permanently blackholed
-                         * on the direct path. The retry timestamp above is
-                         * what bounds re-attempts to once per
-                         * INITIAL_HANDSHAKE_RETRY_MS. */
-                        wireguardif_connect(netif, (u8_t)p->wg_peer_index);
-                        ESP_LOGI(TAG, "WG direct handshake %s to %s",
-                                 first_try ? "init" : "retry", p->hostname);
-                    }
-#undef INITIAL_HANDSHAKE_RETRY_MS
-                }
-            }
-        }
-
+        uint32_t round = pending_probes[i].round;
         pending_probes[i].active = false;
         matched = true;
+
+        /* Direct reply from the pinged address: candidate best path */
+        if (path_ok) {
+            disco_handle_direct_pong(ml, peer_idx, round, pkt->src_ip, pkt->src_port,
+                                     (uint32_t)rtt_ms, now);
+        }
         break;
     }
 
@@ -1251,7 +2192,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         for (int i = 0; i < MAX_PENDING_PROBES; i++) {
             if (pending_probes[i].active) active_count++;
         }
-        ESP_LOGW(TAG, "DISCO PONG unmatched from %s (via %s) txid=%02x%02x%02x%02x, active_probes=%d",
+        ESP_LOGD(TAG, "DISCO PONG unmatched from %s (via %s) txid=%02x%02x%02x%02x, active_probes=%d",
                  name, pkt->via_derp ? "DERP" : "direct",
                  txid[0], txid[1], txid[2], txid[3], active_count);
     }
@@ -1263,7 +2204,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     /* Verify DISCO magic */
     if (memcmp(pkt->data, DISCO_MAGIC, 6) != 0) return;
 
-    ESP_LOGI(TAG, "DISCO RX: %d bytes via %s, disco_key=%02x%02x%02x%02x",
+    ESP_LOGD(TAG, "DISCO RX: %d bytes via %s, disco_key=%02x%02x%02x%02x",
              (int)pkt->len, pkt->via_derp ? "DERP" : "direct",
              pkt->data[6], pkt->data[7], pkt->data[8], pkt->data[9]);
 
@@ -1279,19 +2220,33 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
 
     if (ciphertext_len < NACL_BOX_MACBYTES) return;
 
+    /* Drop DISCO from disco keys that aren't in our netmap BEFORE any X25519:
+     * otherwise random sender keys force a full scalar multiplication per
+     * packet (unauthenticated CPU DoS, reachable via DERP). Tailscale's
+     * magicsock likewise ignores disco messages from unknown keys. */
+    int sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
+    if (sender_idx < 0) {
+        ESP_LOGD(TAG, "DISCO from unknown disco key, ignoring");
+        return;
+    }
+
     size_t plaintext_len = ciphertext_len - NACL_BOX_MACBYTES;
     uint8_t *plaintext = malloc(plaintext_len);
     if (!plaintext) return;
 
-    if (nacl_box_open(plaintext, ciphertext, ciphertext_len, nonce,
-                      sender_disco_key, ml->disco_private_key) != 0) {
-        /* Name the claimed sender: the packet carries the sender's current
-         * disco pubkey -- if it matches a known peer the failure is OUR
-         * stale key material; if unknown, the sender rotated or is
-         * foreign, and the prefix lets it be correlated externally. */
-        int sender_idx = find_peer_by_disco_key(ml, sender_disco_key);
+    /* Cached shared key: the X25519 inside nacl_box_open() costs ~30 ms and
+     * would otherwise run on every DISCO packet received. */
+    uint8_t disco_shared[32];
+    nacl_box_shared_get(disco_shared, sender_disco_key, ml->disco_private_key);
+
+    if (nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce,
+                              disco_shared) != 0) {
+        /* Name the claimed sender and the arrival path: the sender's disco
+         * key is a known peer's (checked above), so a failure here is stale
+         * key material on one side, and the key prefix lets it be
+         * correlated with the other node's logs. */
         ESP_LOGW(TAG, "DISCO decrypt failed (from %s via %s, disco_key=%02x%02x%02x%02x...)",
-                 sender_idx >= 0 ? ml->peers[sender_idx].hostname : "unknown peer",
+                 ml->peers[sender_idx].hostname,
                  pkt->via_derp ? "DERP" : "direct",
                  sender_disco_key[0], sender_disco_key[1],
                  sender_disco_key[2], sender_disco_key[3]);
@@ -1326,18 +2281,46 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
             size_t ep_data_len = plaintext_len - 2;
             int ep_count = ep_data_len / 18;
 
-            ESP_LOGI(TAG, "CallMeMaybe from %s: %d endpoints (udp_path=%d, at_sock=%d)",
+            ESP_LOGD(TAG, "CallMeMaybe from %s: %d endpoints (udp_path=%d, at_sock=%d)",
                      ml->peers[peer_idx].hostname, ep_count,
                      disco_has_udp_path(ml), ml_at_socket_is_ready());
 
-            /* Reply with our own CallMeMaybe (bidirectional NAT traversal).
-             * Skip on cellular: our endpoints are behind CGNAT and unreachable. */
-            if (!ml_at_socket_is_ready()) {
-                disco_send_call_me_maybe(ml, peer_idx);
-            }
+            /* This used to reply with our own CallMeMaybe here ("bidirectional
+             * NAT traversal") - disco_send_call_me_maybe() has no rate limit
+             * of its own, and this reply is exactly what the *other* side's
+             * own identical reply-to-CMM logic reacts to, so two peers that
+             * ever exchange one CMM start an unbounded mutual reply loop
+             * (confirmed on real hardware: ~150-250ms cadence, sustained for
+             * about a minute after a cold-start convergence, only stopping
+             * once a direct path won or a packet in the chain happened to
+             * drop). Real Tailscale's handleCallMeMaybe() (endpoint.go) never
+             * does this - a CallMeMaybe there is only ever sent proactively
+             * from the heartbeat path (sendDiscoPingsLocked's own
+             * sendCallMeMaybe flag), never as a receive-triggered reply.
+             * Removed rather than rate-limited, matching the reference
+             * design instead of bolting a throttle onto behavior that
+             * shouldn't exist at all. Bidirectional discovery is still
+             * covered by this file's own independent, one-directional
+             * triggers (the initial add_peer burst, the post-STUN one-shot
+             * broadcast, ML_PEER_REQ_HANDSHAKE from microlink_tcp_connect()) -
+             * none of them receive-triggered, so none can form this loop. */
 
-            /* Probe each endpoint with a DISCO ping.
-             * Skip on cellular: direct UDP impossible, saves TX queue capacity. */
+            /* Merge each offered endpoint into p->endpoints[] - matching real
+             * Tailscale's handleCallMeMaybe(), which updates/inserts into its
+             * persistent per-endpoint endpointState map rather than firing an
+             * independent, untracked ping per endpoint per CallMeMaybe
+             * received. An existing (ip,port) gets its last_ping_ms zeroed to
+             * force a fresh probe this round despite ML_DISCO_PING_INTERVAL_MS
+             * (matching handleCallMeMaybe() explicitly zeroing lastPing); a
+             * genuinely new one is appended if there's room. This is what
+             * fixed a real incident found on real hardware: the old
+             * per-endpoint disco_build_ping() loop registered one brand-new,
+             * untracked probe-table entry per offered endpoint on *every*
+             * CallMeMaybe, with nothing recognizing "I already have an
+             * outstanding probe to this address" - repeated CMMs during a
+             * cold-start convergence filled a 32-slot probe table within
+             * about a minute.
+             * Skip merging/probing on cellular: direct UDP impossible there. */
             for (int i = 0; !ml_at_socket_is_ready() && i < ep_count && i < ML_MAX_ENDPOINTS; i++) {
                 const uint8_t *entry = ep_data + (i * 18);
                 uint16_t port = (entry[16] << 8) | entry[17];
@@ -1349,7 +2332,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
                 }
                 if (entry[10] != 0xff || entry[11] != 0xff) is_v4_mapped = false;
 
-                ESP_LOGI(TAG, "  CMM ep[%d]: v4mapped=%d port=%d bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+                ESP_LOGD(TAG, "  CMM ep[%d]: v4mapped=%d port=%d bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
                          i, is_v4_mapped, port,
                          entry[0], entry[1], entry[2], entry[3],
                          entry[4], entry[5], entry[6], entry[7],
@@ -1357,32 +2340,47 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
                          entry[12], entry[13], entry[14], entry[15]);
 
                 if (!is_v4_mapped || port == 0) continue;
+                {
+                    uint32_t cand = ((uint32_t)entry[12] << 24) | ((uint32_t)entry[13] << 16) |
+                                    ((uint32_t)entry[14] << 8) | entry[15];
+                    /* Never probe/install tunnel-internal, loopback, multicast or
+                     * broadcast addresses offered in a CallMeMaybe. */
+                    if (!wg_endpoint_ip4_is_valid_underlay(cand)) continue;
+                }
 
                 uint32_t ip = ((uint32_t)entry[12] << 24) |
                               ((uint32_t)entry[13] << 16) |
                               ((uint32_t)entry[14] << 8) |
                               (uint32_t)entry[15];
 
-                /* Send DISCO ping to this endpoint */
-                if (disco_has_udp_path(ml)) {
-                    uint8_t ping_pkt[256];
-                    size_t ping_len = 0;
-                    disco_build_ping(ml, peer_idx, ping_pkt, &ping_len);
-
-                    if (ping_len > 0) {
-                        int ret = disco_udp_sendto(ml, ping_pkt, ping_len, ip, port);
-                        ESP_LOGI(TAG, "CMM probe -> %d.%d.%d.%d:%d (%d bytes, ret=%d)",
-                                 (int)((ip >> 24) & 0xFF), (int)((ip >> 16) & 0xFF),
-                                 (int)((ip >> 8) & 0xFF), (int)(ip & 0xFF),
-                                 (int)port, (int)ping_len, ret);
+                ml_peer_t *cmm_peer = &ml->peers[peer_idx];
+                int match = -1;
+                for (int k = 0; k < cmm_peer->endpoint_count && k < ML_MAX_ENDPOINTS; k++) {
+                    if (!cmm_peer->endpoints[k].is_ipv6 &&
+                        cmm_peer->endpoints[k].ip == ip && cmm_peer->endpoints[k].port == port) {
+                        match = k;
+                        break;
                     }
-                } else {
-                    ESP_LOGW(TAG, "CMM probe skipped: no UDP path (sock4=%d)", ml->disco_sock4);
                 }
+                if (match >= 0) {
+                    cmm_peer->endpoints[match].last_ping_ms = 0;  /* force a fresh probe this round */
+                } else if (cmm_peer->endpoint_count < ML_MAX_ENDPOINTS) {
+                    int slot = cmm_peer->endpoint_count++;
+                    cmm_peer->endpoints[slot].ip = ip;
+                    cmm_peer->endpoints[slot].port = port;
+                    cmm_peer->endpoints[slot].is_ipv6 = false;
+                    cmm_peer->endpoints[slot].last_ping_ms = 0;
+                }
+                /* Table full and genuinely new: dropped, same as real
+                 * Tailscale's map would just keep growing but ours can't -
+                 * the next MapResponse refresh naturally supersedes this. */
             }
 
-            /* Also force-ping peer's known endpoints from MapResponse */
-            disco_send_ping_to_peer(ml, peer_idx, true);
+            /* One ping round covers every endpoint just merged above, plus
+             * whatever was already known - matches handleCallMeMaybe()
+             * calling sendDiscoPingsLocked() exactly once after updating its
+             * endpoint map, not once per endpoint. */
+            disco_ping_round(ml, peer_idx, true);
         }
         break;
     default:
@@ -1399,7 +2397,7 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
  * ========================================================================== */
 
 static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
-    ESP_LOGI(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
+    ESP_LOGD(TAG, "WG RX: %d bytes, via_derp=%d, type=%d, from=%02x%02x%02x%02x",
              (int)pkt->len, pkt->via_derp,
              pkt->len >= 4 ? pkt->data[0] : -1,
              pkt->src_pubkey[0], pkt->src_pubkey[1], pkt->src_pubkey[2], pkt->src_pubkey[3]);
@@ -1409,7 +2407,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     }
 
     struct netif *netif = (struct netif *)ml->wg_netif;
-    void *device = netif->state;
+    void *device = wg_mgr_device(netif);
     if (!device) {
         free(pkt->data);
         return;
@@ -1463,11 +2461,9 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     plaintext[pt_len++] = 0;  /* version */
 
     /* 1. Local LAN IP endpoint (critical for same-network peers) */
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (netif) {
-        esp_netif_ip_info_t ip_info;
-        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-            uint32_t local_ip = ntohl(ip_info.ip.addr);
+    {
+        uint32_t local_ip;
+        if (ml_lan_ipv4(&local_ip)) {
             uint16_t local_port = ml->disco_local_port;
 
             if (local_port > 0) {
@@ -1483,7 +2479,7 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
                 plaintext[pt_len++] = local_port & 0xFF;
                 ep_count++;
 
-                ESP_LOGI(TAG, "CMM endpoint: LAN %lu.%lu.%lu.%lu:%u",
+                ESP_LOGD(TAG, "CMM endpoint: LAN %lu.%lu.%lu.%lu:%u",
                          (unsigned long)((local_ip >> 24) & 0xFF),
                          (unsigned long)((local_ip >> 16) & 0xFF),
                          (unsigned long)((local_ip >> 8) & 0xFF),
@@ -1508,7 +2504,7 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
         plaintext[pt_len++] = pub_port & 0xFF;
         ep_count++;
 
-        ESP_LOGI(TAG, "CMM endpoint: STUN %lu.%lu.%lu.%lu:%u",
+        ESP_LOGD(TAG, "CMM endpoint: STUN %lu.%lu.%lu.%lu:%u",
                  (unsigned long)((pub_ip >> 24) & 0xFF),
                  (unsigned long)((pub_ip >> 16) & 0xFF),
                  (unsigned long)((pub_ip >> 8) & 0xFF),
@@ -1525,8 +2521,9 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     esp_fill_random(nonce, DISCO_NONCE_LEN);
 
     uint8_t ciphertext[sizeof(plaintext) + NACL_BOX_MACBYTES];
-    nacl_box(ciphertext, plaintext, pt_len, nonce,
-             p->disco_key, ml->disco_private_key);
+    uint8_t disco_shared[32];
+    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
+    nacl_box_afternm(ciphertext, plaintext, pt_len, nonce, disco_shared);
 
     /* Build packet: magic(6) + disco_pubkey(32) + nonce(24) + ciphertext */
     uint8_t pkt[256];
@@ -1540,15 +2537,15 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     /* Send via DERP */
     esp_err_t err = ml_derp_queue_send(ml, p->public_key, pkt, pos);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "CallMeMaybe sent to %s (%d endpoints)", p->hostname, ep_count);
+        ESP_LOGD(TAG, "CallMeMaybe sent to %s (%d endpoints)", p->hostname, ep_count);
     } else {
         ESP_LOGW(TAG, "CallMeMaybe send failed for %s: %d", p->hostname, err);
     }
 }
 
-/* Public wrapper for UDP API to trigger CallMeMaybe.
+/* CallMeMaybe to one peer, for ML_PEER_REQ_HANDSHAKE (wg_mgr task only).
  * Skip on cellular: our endpoints are behind CGNAT and unreachable. */
-void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
+static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
     if (ml_at_socket_is_ready()) return;  /* cellular: CMM useless */
     int idx = find_peer_by_ip(ml, peer_vpn_ip);
     if (idx >= 0) {
@@ -1556,7 +2553,9 @@ void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
     }
 }
 
-/* On-demand WG handshake trigger (called from TCP/UDP API when session needed).
+/* On-demand WG handshake trigger, for ML_PEER_REQ_HANDSHAKE (posted by the
+ * TCP/UDP API when a session is needed). wg_mgr task only: it walks peers[]
+ * and drives WireGuard handshake state, both owned by this task.
  *
  * Dual-path strategy:
  * 1. DERP: Always send via DERP relay (reliable, works through all NATs)
@@ -1570,7 +2569,7 @@ void ml_wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
  *
  * The direct handshake arrives at the peer's magicsock UDP socket, wakes
  * the lazy peer, and wireguard-go processes the init and responds. */
-esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
+static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     if (!ml || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
 
     int idx = find_peer_by_ip(ml, dest_vpn_ip);
@@ -1589,16 +2588,24 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
     ESP_LOGI(TAG, "WG handshake triggered (DERP) to %s", p->hostname);
 
-    /* Path 2: Direct UDP (if DISCO has a known endpoint).
+    /* Path 2: Direct UDP (if DISCO currently trusts a direct endpoint).
      * This wakes the peer's magicsock via receiveIPv4 → noteRecvActivity.
      * Set connect_ip first, then call wireguardif_connect which copies
-     * connect_ip → ip and starts a second handshake to the direct endpoint. */
-    if (p->best_ip != 0 && p->best_port != 0) {
+     * connect_ip → ip and starts a second handshake to the direct endpoint.
+     * The second handshake replaces the DERP one, so skip it when the
+     * direct path has expired: best_ip is kept after expiry and may be dead. */
+    if (p->has_direct_path && ml_get_time_ms() < p->trust_until_ms &&
+        p->best_ip != 0 && p->best_port != 0) {
         ip_addr_t ep_ip;
         IP_SET_TYPE_VAL(ep_ip, IPADDR_TYPE_V4);
         ip4_addr_set_u32(ip_2_ip4(&ep_ip), htonl(p->best_ip));
-        wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
-                                     &ep_ip, p->best_port);
+        /* Only connect if wireguardif took the address: on ERR_ARG (not a
+         * valid underlay endpoint) connect would re-force the previous
+         * connect_ip instead. */
+        if (wireguardif_update_endpoint(netif, (u8_t)p->wg_peer_index,
+                                        &ep_ip, p->best_port) != ERR_OK) {
+            return ESP_OK;
+        }
         wireguardif_connect(netif, (u8_t)p->wg_peer_index);
         ESP_LOGI(TAG, "WG handshake triggered (direct) to %s at %d.%d.%d.%d:%d",
                  p->hostname,
@@ -1610,32 +2617,31 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     return ESP_OK;
 }
 
-bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
-    if (!ml || !ml->wg_netif) return false;
-    int idx = find_peer_by_ip(ml, vpn_ip);
-    if (idx < 0) return false;
-    ml_peer_t *p = &ml->peers[idx];
-    if (p->wg_peer_index < 0) return false;
+/* Publish which peers have a usable session, for ml_wg_mgr_peer_is_up() on
+ * other tasks. wg_mgr only. */
+static void wg_publish_session_state(microlink_t *ml) {
     struct netif *netif = (struct netif *)ml->wg_netif;
-    ip_addr_t cur_ip;
-    u16_t cur_port;
-    bool up = wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, &cur_ip, &cur_port) == ERR_OK;
-    if (up) {
-        /* Verify WG internal peer key matches our DISCO peer */
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-        if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
-            struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
-            bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
-            ESP_LOGI(TAG, "WG peer UP: %s wg_idx=%d ep=%s:%u key=%02x%02x%02x%02x %s",
-                     p->hostname, p->wg_peer_index,
-                     ip_addr_isany(&cur_ip) ? "DERP" : ipaddr_ntoa(&cur_ip),
-                     cur_port,
-                     wp->public_key[0], wp->public_key[1],
-                     wp->public_key[2], wp->public_key[3],
-                     key_match ? "KEY_OK" : "KEY_MISMATCH!");
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        uint32_t up_ip = 0;
+        const ml_peer_t *p = &ml->peers[i];
+        if (netif && i < ml->peer_count && p->active && p->wg_peer_index >= 0 &&
+            wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL) == ERR_OK) {
+            up_ip = p->vpn_ip;
+        }
+        if (__atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_RELAXED) != up_ip) {
+            __atomic_store_n(&ml->wg_session_up_ip[i], up_ip, __ATOMIC_RELEASE);
         }
     }
-    return up;
+}
+
+bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
+    if (!ml || vpn_ip == 0) return false;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (__atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_ACQUIRE) == vpn_ip) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void ml_wg_mgr_update_transport(microlink_t *ml) {
@@ -1702,19 +2708,25 @@ static void disco_periodic_probes(microlink_t *ml) {
          * has_direct_path so the upgrade probe re-fires, plus one extra PING
          * to recover trust faster than the heartbeat would. Only fall back to
          * DERP when the data path is ALSO stale. */
-        if (p->has_direct_path && now > p->trust_until_ms) {
+        /* No device to read last_rx from (netif->state still hidden after
+         * wg_mgr_device()'s retries): unknown, so leave the path as it is
+         * and decide on a later pass rather than reverting to DERP. */
+        bool trust_expired = p->has_direct_path && now > p->trust_until_ms;
+        struct wireguard_device *dev = NULL;
+        bool rx_unknown = false;
+        if (trust_expired && ml->wg_netif && p->wg_peer_index >= 0 &&
+            p->wg_peer_index < WIREGUARD_MAX_PEERS) {
+            dev = wg_mgr_device((struct netif *)ml->wg_netif);
+            rx_unknown = !dev;
+        }
+        if (trust_expired && !rx_unknown) {
             uint32_t last_rx_age_ms = 0xFFFFFFFF;
-            if (ml->wg_netif && p->wg_peer_index >= 0 &&
-                p->wg_peer_index < WIREGUARD_MAX_PEERS) {
-                struct netif *netif = (struct netif *)ml->wg_netif;
-                struct wireguard_device *dev = (struct wireguard_device *)netif->state;
-                if (dev) {
-                    struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
-                    if (wp->last_rx) {
-                        uint32_t now_wg = wireguard_sys_now();
-                        uint32_t age = now_wg - wp->last_rx;
-                        last_rx_age_ms = (age > 0x7FFFFFFFu) ? 0 : age;
-                    }
+            if (dev) {
+                struct wireguard_peer *wp = &dev->peers[p->wg_peer_index];
+                if (wp->last_rx) {
+                    uint32_t now_wg = wireguard_sys_now();
+                    uint32_t age = now_wg - wp->last_rx;
+                    last_rx_age_ms = (age > 0x7FFFFFFFu) ? 0 : age;
                 }
             }
 
@@ -1729,7 +2741,7 @@ static void disco_periodic_probes(microlink_t *ml) {
                                   "(last_rx=%ums) - keeping endpoint, single PING",
                              p->hostname, (unsigned)last_rx_age_ms);
                     if (!ml_at_socket_is_ready()) {
-                        disco_send_ping_to_peer(ml, i, true);
+                        disco_ping_round(ml, i, true);
                     }
                 } else {
                     ESP_LOGI(TAG, "Direct path to %s expired (last_rx=%ums), reverting to DERP",
@@ -1747,7 +2759,7 @@ static void disco_periodic_probes(microlink_t *ml) {
 
                     /* Force-ping to try re-establishing direct path (WiFi only) */
                     if (!ml_at_socket_is_ready()) {
-                        disco_send_ping_to_peer(ml, i, true);
+                        disco_ping_round(ml, i, true);
                     }
                 }
             }
@@ -1763,7 +2775,7 @@ static void disco_periodic_probes(microlink_t *ml) {
         if (!ml_at_socket_is_ready() && !p->has_direct_path &&
             now - p->last_upgrade_ms > up_interval) {
             if (upgrade_probes_sent < DISCO_PROBES_PER_TICK) {
-                disco_send_ping_to_peer(ml, i, false);
+                disco_ping_round(ml, i, false);
                 p->last_upgrade_ms = now;
                 /* Back off: this upgrade attempt is (so far) unanswered. Double
                  * the interval up to the cap so a P2P-hostile network doesn't
@@ -1777,12 +2789,20 @@ static void disco_periodic_probes(microlink_t *ml) {
         }
 
         /* Heartbeat on active direct paths (every HEARTBEAT interval).
-         * MUST use force=true because HEARTBEAT_MS (3s) < PING_INTERVAL_MS (5s),
-         * so the rate limiter would always block heartbeat pings.
+         * Only the best path is pinged; a full round (force=true, because
+         * HEARTBEAT_MS (3s) < PING_INTERVAL_MS (5s) and the per-endpoint
+         * rate limiter would block it) runs every DISCO_FULL_PING_INTERVAL_MS
+         * to look for a better path, and as soon as the best path misses a
+         * heartbeat so another one can take over before trust expires.
          * Heartbeats are NEVER throttled — they're time-critical for trust_until_ms. */
         if (p->has_direct_path &&
             now - p->last_ping_sent_ms > ml->t_disco_heartbeat_ms) {
-            disco_send_ping_to_peer(ml, i, true);
+            bool best_shaky = now - p->best_pong_ms > 2 * (uint64_t)ml->t_disco_heartbeat_ms;
+            if (best_shaky || now - p->last_full_ping_ms >= DISCO_FULL_PING_INTERVAL_MS) {
+                disco_ping_round(ml, i, true);
+            } else {
+                disco_ping_best(ml, i);
+            }
         }
     }
 
@@ -1790,7 +2810,7 @@ static void disco_periodic_probes(microlink_t *ml) {
     disco_probe_start_idx = (start + DISCO_PROBES_PER_TICK) % (ml->peer_count > 0 ? ml->peer_count : 1);
 
     /* Expire old pending probes.
-     * MUST refresh 'now' because disco_send_ping_to_peer() above may have
+     * MUST refresh 'now' because disco_ping_round() above may have
      * registered probes with sent_ms NEWER than our stale 'now' from the top
      * of this function. Without refresh, now - sent_ms underflows to ~UINT64_MAX
      * which is always > PING_TIMEOUT_MS, causing immediate false expiry. */
@@ -1811,8 +2831,10 @@ void ml_wg_mgr_task(void *arg) {
     microlink_t *ml = (microlink_t *)arg;
     ESP_LOGI(TAG, "WG Manager task started (Core %d)", xPortGetCoreID());
 
-    /* Initialize probe tracking */
+    /* Initialize probe tracking (module statics survive a stop/start) */
     memset(pending_probes, 0, sizeof(pending_probes));
+    s_disco_round = 0;
+    disco_probe_start_idx = 0;
 
     /* Load cached peers from NVS for fast boot */
     int cached = ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
@@ -1829,7 +2851,6 @@ void ml_wg_mgr_task(void *arg) {
     if (wait_bits & ML_EVT_SHUTDOWN_REQUEST) {
         ESP_LOGI(TAG, "Shutdown requested before registration, exiting");
         ml_task_exit(ml, ML_TASK_BIT_WG_MGR);
-        return;  /* Not reached */
     }
 
     ESP_LOGI(TAG, "Coord registered, initializing WireGuard...");
@@ -1847,13 +2868,15 @@ void ml_wg_mgr_task(void *arg) {
 
     uint64_t last_disco_probe_ms = 0;
     uint64_t last_wg_periodic_ms = 0;
+    uint64_t last_session_publish_ms = 0;
     uint64_t last_exit_node_check_ms = 0;
     bool derp_was_connected = false;
     bool stun_cmm_sent = false;  /* One-shot: send CMMs after first STUN result */
 
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
-        /* Process peer updates from coord task */
+        /* Process peer updates from coord task (and app-side requests) */
         process_peer_updates(ml);
+        cmm_sweep_step(ml);
 
         /* Track DERP connection state for DISCO.
          * Note: We DON'T re-initiate WG handshakes on DERP connect because
@@ -1916,10 +2939,31 @@ void ml_wg_mgr_task(void *arg) {
             free(disco_pkt.data);
         }
 
+        /* Idle wait: block until a producer signals work (WG/DISCO packet,
+         * peer update or request; see ml_wg_mgr_wake) or the periodic tick.
+         * This replaces a fixed 10 ms poll (100 wakeups/s while idle). A give
+         * between the emptiness check and the take is not lost: the binary
+         * semaphore stays given. */
+        if (uxQueueMessagesWaiting(ml->wg_rx_queue) == 0 &&
+            uxQueueMessagesWaiting(ml->disco_rx_queue) == 0 &&
+            uxQueueMessagesWaiting(ml->peer_update_queue) == 0
+#ifdef CONFIG_ML_ZERO_COPY_WG
+            && __atomic_load_n(&ml->zc.rx_tail, __ATOMIC_RELAXED) ==
+               __atomic_load_n(&ml->zc.rx_head, __ATOMIC_ACQUIRE)
+#endif
+            ) {
+            xSemaphoreTake(ml->wg_wake, pdMS_TO_TICKS(ML_WG_IDLE_TICK_MS));
+        }
+
         /* Process WireGuard packets */
         ml_rx_packet_t wg_pkt;
-        while (xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE) {
+        bool wg_rx = false;
+        if (xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE) {
+            wg_rx = true;
             process_wg_packet(ml, &wg_pkt);
+            while (xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE) {
+                process_wg_packet(ml, &wg_pkt);
+            }
         }
 
         /* Run WireGuard periodic processing (handshakes, keepalives, rekeys).
@@ -1927,13 +2971,20 @@ void ml_wg_mgr_task(void *arg) {
          * preventing heavy crypto (X25519, ChaCha20-Poly1305) from monopolizing
          * the TCPIP thread and blocking all socket operations system-wide. */
         uint64_t now = ml_get_time_ms();
+        if (wg_rx || now - last_session_publish_ms >= 100) {
+            wg_publish_session_state(ml);
+            last_session_publish_ms = now;
+        }
         if (ml->wg_netif && now - last_wg_periodic_ms >= 400) {
             uint64_t t0 = now;
             wireguardif_periodic((struct netif *)ml->wg_netif);
             uint64_t dt = ml_get_time_ms() - t0;
             last_wg_periodic_ms = now;
-            ESP_LOGI(TAG, "wireguardif_periodic: %llu ms", (unsigned long long)dt);
+            ESP_LOGD(TAG, "wireguardif_periodic: %lu ms", (unsigned long)dt);
         }
+
+        /* Save handshake timestamps flagged by the rx path (rate-limited flash write) */
+        ml_wg_ts_nvs_poll(ml, false);
 
         /* Periodic DISCO probes (every 1s check) */
         now = ml_get_time_ms();
@@ -1942,17 +2993,17 @@ void ml_wg_mgr_task(void *arg) {
             disco_periodic_probes(ml);
             uint64_t dt = ml_get_time_ms() - t0;
             last_disco_probe_ms = now;
-            ESP_LOGI(TAG, "disco_periodic_probes: %llu ms", (unsigned long long)dt);
+            ESP_LOGD(TAG, "disco_periodic_probes: %lu ms", (unsigned long)dt);
         }
 
         /* Safety net: make sure the configured tailnet-range fallback peer
          * actually has a live WG session. Fallback-routed traffic for some
-         * OTHER peer goes through raw wireguardif_output(), which never
-         * calls ml_wg_mgr_trigger_handshake() the way our own TCP/UDP API
-         * paths do -- so if the initial kick in wg_apply_exit_node() raced
-         * DERP startup, or the session later dropped, nothing else would
-         * ever re-trigger it and fallback-routed traffic would silently die
-         * with no session to send on. */
+         * OTHER peer goes through raw wireguardif_output(), which never asks
+         * wg_mgr for a handshake the way our own TCP/UDP API paths do -- so
+         * if the initial kick in wg_apply_exit_node() raced DERP startup, or
+         * the session later dropped, nothing else would ever re-trigger it
+         * and fallback-routed traffic would silently die with no session to
+         * send on. */
         now = ml_get_time_ms();
         if (ml->exit_node_ip != 0 && ml->wg_netif && now - last_exit_node_check_ms > 5000) {
             last_exit_node_check_ms = now;
@@ -1962,27 +3013,25 @@ void ml_wg_mgr_task(void *arg) {
                                                        (u8_t)ml->peers[exit_idx].wg_peer_index,
                                                        NULL, NULL);
                 if (is_up != ERR_OK) {
-                    ml_wg_mgr_trigger_handshake(ml, ml->exit_node_ip);
+                    wg_mgr_trigger_handshake(ml, ml->exit_node_ip);
                 }
             }
         }
 
-        /* Yield - 10ms loop rate for minimum packet processing latency.
-         * Each wake is cheap: queue check + event bits check, no crypto. */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* No trailing delay: the blocking receive above paces the loop and
+         * yields whenever there is nothing to do. */
     }
 
     /* Shutdown WireGuard interface */
-    if (ml->wg_netif) {
-        struct netif *netif = (struct netif *)ml->wg_netif;
-        wireguardif_shutdown(netif);
-        netif_set_link_down(netif);
-        netif_set_down(netif);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        netif_remove(netif);
-        free(netif);
-        ml->wg_netif = NULL;
+    ml_wg_ts_nvs_poll(ml, true);  /* Write pending handshake timestamps now */
+    wg_teardown_interface(ml);
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        __atomic_store_n(&ml->wg_session_up_ip[i], 0, __ATOMIC_RELEASE);
     }
+    /* wg_mgr is the only DISCO user: drop the cached shared keys and the
+     * cache's copy of our disco private key, which would otherwise outlive
+     * microlink_destroy() in static RAM. */
+    nacl_box_shared_cache_wipe();
 
     ESP_LOGI(TAG, "WG Manager task exiting");
     ml_task_exit(ml, ML_TASK_BIT_WG_MGR);

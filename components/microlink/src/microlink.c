@@ -7,11 +7,14 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_filter.h"
+#include "ml_at_validate.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -51,6 +54,8 @@ static void generate_keypair(uint8_t *private_key, uint8_t *public_key) {
     private_key[31] |= 64;
     x25519_base(public_key, private_key, 1);
 }
+
+static uint32_t load_vpn_ip_nvs(void);
 
 static esp_err_t load_or_generate_keys(microlink_t *ml) {
     nvs_handle_t nvs;
@@ -111,22 +116,35 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         ESP_LOGI(TAG, "Keys loaded from NVS");
     }
 
+    nvs_close(nvs);
+
     /* Restore the last-known VPN IP. On a repeat registration of an
      * already-known node, the control plane may omit Node.Addresses in both
      * RegisterResponse and the initial MapResponse (see issue #72), leaving
      * vpn_ip stuck at 0 despite the session otherwise working. */
-    uint32_t saved_vpn_ip = 0;
-    size_t vpn_ip_len = sizeof(saved_vpn_ip);
-    if (nvs_get_blob(nvs, NVS_KEY_VPN_IP, &saved_vpn_ip, &vpn_ip_len) == ESP_OK &&
-        vpn_ip_len == sizeof(saved_vpn_ip) && saved_vpn_ip != 0) {
-        ml->vpn_ip = saved_vpn_ip;
+    ml->vpn_ip = load_vpn_ip_nvs();
+    if (ml->vpn_ip != 0) {
         char ip_str[16];
         microlink_ip_to_str(ml->vpn_ip, ip_str);
         ESP_LOGI(TAG, "VPN IP restored from NVS: %s", ip_str);
     }
-
-    nvs_close(nvs);
     return ESP_OK;
+}
+
+/* Last VPN IP saved by ml_save_vpn_ip_nvs(), or 0 if there is none. */
+static uint32_t load_vpn_ip_nvs(void) {
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        return 0;
+    }
+    uint32_t saved_vpn_ip = 0;
+    size_t vpn_ip_len = sizeof(saved_vpn_ip);
+    if (nvs_get_blob(nvs, NVS_KEY_VPN_IP, &saved_vpn_ip, &vpn_ip_len) != ESP_OK ||
+        vpn_ip_len != sizeof(saved_vpn_ip)) {
+        saved_vpn_ip = 0;
+    }
+    nvs_close(nvs);
+    return saved_vpn_ip;
 }
 
 void ml_save_vpn_ip_nvs(uint32_t vpn_ip) {
@@ -180,6 +198,17 @@ esp_err_t microlink_factory_reset(void) {
         ESP_LOGI(TAG, "Factory reset: keys erased");
     }
 
+    /* Erase runtime settings set via the config UI (auth key, WiFi list,
+     * APN/PPP credentials, control host, UI password). These override
+     * Kconfig, so leaving them would let planted values survive a reset. */
+    err = nvs_open("ml_config", NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        nvs_erase_all(nvs);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+        ESP_LOGI(TAG, "Factory reset: runtime settings erased");
+    }
+
     /* Erase cached peers */
     ml_peer_nvs_init();
     ml_peer_nvs_clear();
@@ -189,67 +218,68 @@ esp_err_t microlink_factory_reset(void) {
     return ESP_OK;
 }
 
+esp_err_t microlink_clear_handshake_timestamps(void) {
+    return ml_wg_ts_nvs_clear();
+}
+
 /* ============================================================================
- * Teardown contract
+ * Task Lifecycle
  *
  * The four worker tasks (net_io, derp_tx, coord, wg_mgr) hold a raw pointer
- * to the context for their whole life, so the context may only be freed once
- * every one of them has *provably* stopped running. Proof is the
- * ml->tasks_running bitmask: microlink_start() sets a task's bit before
- * creating it, and the task clears its own bit from ml_task_exit() as its
- * final act, after which it touches nothing owned by the context.
+ * to the context for their whole life. ml->tasks_alive has one bit per task:
+ * microlink_start() sets it before creating the task, and the task clears it
+ * in ml_task_exit() as its last access to the context. microlink_stop() waits
+ * for the mask to reach zero instead of sleeping a fixed time, and nothing
+ * that a task can still reach is freed while its bit is set.
  *
- * This replaces the previous "set the shutdown bit, sleep 3 s, assume they
- * are gone" teardown. A worker blocked in getaddrinfo() or an mbedTLS
- * handshake on a captive-portal network routinely outlives any fixed sleep;
- * when it woke up it found ml, ml->events and the DERP TX queue already freed
- * and reused, producing use-after-free crashes on real hardware.
+ * A context whose tasks did not exit within CONFIG_ML_STOP_TIMEOUT_MS (a task
+ * stuck in getaddrinfo() or a TCP connect, which cannot be interrupted) is
+ * not freed by microlink_destroy(); it is parked and released by a later
+ * microlink_init()/microlink_destroy() once the task is gone.
  *
- * Waiting forever is not an option either — the caller is usually trying to
- * bring a *new* instance up. So a stop that fails to join hands the context
- * to the orphan list instead: nothing is freed, the stale workers keep
- * running against memory that stays valid, and whichever of
- * microlink_init() / microlink_destroy() / microlink_reap_orphans() runs
- * next releases it once the mask finally reaches zero. Deferring a free is
- * cheap; a use-after-free is a panic and a reboot.
- * Adapted from cplewes/microlink@a415d646.
+ * Approach from fugo101 6a7d8c5 (task-liveness bitmask, orphan parking).
  * ========================================================================== */
 
-/* How long microlink_stop() waits for the workers before giving up on the
- * join and letting the context be orphaned. Long enough to cover a DERP TLS
- * handshake timing out (10 s SO_RCVTIMEO) but not so long that a reconnect
- * stalls behind it. */
-#ifndef ML_STOP_JOIN_TIMEOUT_MS
-#define ML_STOP_JOIN_TIMEOUT_MS 10000
+#ifndef CONFIG_ML_STOP_TIMEOUT_MS
+#define CONFIG_ML_STOP_TIMEOUT_MS 30000
 #endif
-#define ML_JOIN_POLL_MS 20
 
-/* Contexts that could not be freed at destroy time, awaiting their last
- * worker. One slot per outstanding teardown; in practice never more than
- * one, since each teardown is followed by a reap. */
-#define ML_MAX_ORPHANS 4
+/* Time the tasks get to notice the shutdown bit on their own before stop
+ * shuts down their sockets to unblock reads. */
+#define ML_STOP_GRACE_MS    1000
+#define ML_JOIN_POLL_MS     20
+
+/* Every bit a FreeRTOS event group can hold (24 with 32-bit ticks). */
+#define ML_EVT_ALL_BITS     0x00FFFFFFu
+
+/* Contexts whose free had to be deferred. */
+#define ML_MAX_ORPHANS      4
 static microlink_t *s_orphans[ML_MAX_ORPHANS];
 static portMUX_TYPE s_orphan_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void ml_release(microlink_t *ml);
+/* Contexts allocated and not yet freed (including parked ones). The peer
+ * NVS cache is process-wide and is closed when the last one goes. */
+static int s_live_contexts;
 
-uint32_t ml_tasks_running(const microlink_t *ml) {
+uint32_t ml_tasks_alive(const microlink_t *ml) {
     if (!ml) return 0;
-    return __atomic_load_n(&ml->tasks_running, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&ml->tasks_alive, __ATOMIC_ACQUIRE);
 }
 
-bool ml_shutdown_pending(microlink_t *ml) {
+bool ml_shutdown_requested(const microlink_t *ml) {
     if (!ml || !ml->events) return true;
     return (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) != 0;
 }
 
 void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
     if (ml) {
-        __atomic_fetch_and(&ml->tasks_running, ~task_bit, __ATOMIC_RELEASE);
+        if (task_bit & ML_TASK_BIT_NET_IO)  ml->net_io_task = NULL;
+        if (task_bit & ML_TASK_BIT_DERP_TX) ml->derp_tx_task = NULL;
+        if (task_bit & ML_TASK_BIT_COORD)   ml->coord_task = NULL;
+        if (task_bit & ML_TASK_BIT_WG_MGR)  ml->wg_mgr_task = NULL;
+        /* From here on ml may be freed by another task at any moment. */
+        __atomic_fetch_and(&ml->tasks_alive, ~task_bit, __ATOMIC_RELEASE);
     }
-    /* ml, ml->events and every ml-owned queue are off limits from here on:
-     * clearing the bit above is exactly what licenses another task to free
-     * them, possibly before the vTaskDelete() below has even run. */
     vTaskDelete(NULL);
     for (;;) { vTaskDelay(portMAX_DELAY); }  /* not reached */
 }
@@ -262,86 +292,115 @@ static void ml_describe_tasks(uint32_t mask, char *out, size_t out_len) {
              (mask & ML_TASK_BIT_WG_MGR)  ? " wg_mgr"  : "");
 }
 
-/* Poll the liveness mask until it clears or the deadline passes. Returns the
- * mask of tasks still running (0 == fully joined). */
-static uint32_t ml_join_tasks(microlink_t *ml, uint32_t timeout_ms) {
-    uint32_t waited_ms = 0;
+/* Wait until every task has exited or timeout_ms passes. Returns the mask of
+ * tasks still running. */
+static uint32_t ml_join_tasks(const microlink_t *ml, uint32_t timeout_ms) {
+    uint32_t waited = 0;
     uint32_t alive;
-
-    while ((alive = ml_tasks_running(ml)) != 0 && waited_ms < timeout_ms) {
+    while ((alive = ml_tasks_alive(ml)) != 0 && waited < timeout_ms) {
         vTaskDelay(pdMS_TO_TICKS(ML_JOIN_POLL_MS));
-        waited_ms += ML_JOIN_POLL_MS;
+        waited += ML_JOIN_POLL_MS;
     }
     return alive;
 }
 
-static void ml_orphan_park(microlink_t *ml) {
-    int slot = -1;
-
-    portENTER_CRITICAL(&s_orphan_mux);
-    for (int i = 0; i < ML_MAX_ORPHANS; i++) {
-        if (!s_orphans[i]) { s_orphans[i] = ml; slot = i; break; }
-    }
-    portEXIT_CRITICAL(&s_orphan_mux);
-
-    if (slot < 0) {
-        /* Every slot taken means several teardowns in a row all left workers
-         * behind — the network is badly wedged. Leaking permanently is still
-         * the correct trade against a use-after-free. */
-        ESP_LOGE(TAG, "orphan table full; context %p leaked permanently", ml);
-    } else {
-        ESP_LOGW(TAG, "context %p parked in orphan slot %d until its workers exit",
-                 ml, slot);
-    }
+/* shutdown() a task's TCP socket so a recv()/send() blocked in it returns at
+ * once instead of after its SO_RCVTIMEO (up to 60 s for a MapResponse). The
+ * owning task still closes the descriptor itself. AT-bridge descriptors are
+ * not lwIP sockets; those tasks are left to their own timeouts. */
+static void ml_unblock_socket(int fd) {
+    if (fd < 0 || ml_at_socket_is_at_fd(fd)) return;
+    shutdown(fd, SHUT_RDWR);
 }
 
-void microlink_reap_orphans(void) {
-    for (int i = 0; i < ML_MAX_ORPHANS; i++) {
-        microlink_t *ripe = NULL;
-
-        portENTER_CRITICAL(&s_orphan_mux);
-        if (s_orphans[i] && ml_tasks_running(s_orphans[i]) == 0) {
-            ripe = s_orphans[i];
-            s_orphans[i] = NULL;
-        }
-        portEXIT_CRITICAL(&s_orphan_mux);
-
-        if (ripe) {
-            ESP_LOGW(TAG, "reaping orphaned context %p (workers finally exited)", ripe);
-            ml_release(ripe);
-        }
+/* Free every packet buffer still sitting in the queues. Each item owns heap
+ * memory that vQueueDelete()/xQueueReset() would otherwise drop. Precondition:
+ * no task is running. */
+static void ml_drain_queues(microlink_t *ml) {
+    int dropped = 0;
+    ml_rx_packet_t pkt;
+    QueueHandle_t rxq[] = { ml->disco_rx_queue, ml->wg_rx_queue, ml->stun_rx_queue };
+    for (size_t i = 0; i < sizeof(rxq) / sizeof(rxq[0]); i++) {
+        if (!rxq[i]) continue;
+        while (xQueueReceive(rxq[i], &pkt, 0) == pdTRUE) { free(pkt.data); dropped++; }
     }
+    if (ml->derp_tx_queue) {
+        ml_derp_tx_item_t item;
+        while (xQueueReceive(ml->derp_tx_queue, &item, 0) == pdTRUE) { free(item.data); dropped++; }
+    }
+    if (ml->peer_update_queue) {
+        ml_peer_update_t *upd;
+        while (xQueueReceive(ml->peer_update_queue, &upd, 0) == pdTRUE) { free(upd); dropped++; }
+    }
+    if (ml->coord_cmd_queue) xQueueReset(ml->coord_cmd_queue);
+    if (dropped) ESP_LOGI(TAG, "Freed %d queued buffers", dropped);
 }
 
-/* Free everything the context owns. Precondition: ml_tasks_running(ml) == 0.
- * Called either straight from microlink_destroy() or later from the reaper. */
+/* Release what one start/stop run owns and reset per-run state so the next
+ * microlink_start() begins clean. Precondition: no task is running. */
+static void ml_release_run_resources(microlink_t *ml) {
+#ifdef CONFIG_ML_ZERO_COPY_WG
+    ml_zerocopy_deinit(ml);
+#endif
+    if (ml->disco_sock4 >= 0) { ml_close_sock(ml->disco_sock4); ml->disco_sock4 = -1; }
+    if (ml->disco_sock6 >= 0) { ml_close_sock(ml->disco_sock6); ml->disco_sock6 = -1; }
+    if (ml->stun_sock >= 0)   { ml_close_sock(ml->stun_sock);   ml->stun_sock = -1; }
+    if (ml->stun_sock6 >= 0)  { ml_close_sock(ml->stun_sock6);  ml->stun_sock6 = -1; }
+    /* coord and derp_tx close their own connections on exit (coord_close_conn,
+     * ml_derp_disconnect); these only catch a task that never ran. */
+    if (ml->coord_sock >= 0)  { ml_close_sock(ml->coord_sock);  ml->coord_sock = -1; }
+    if (ml->derp.sockfd >= 0) { ml_derp_disconnect(ml); }
+
+    if (ml->wg_netif) {
+        /* wg_mgr removes and frees the netif on exit; if it is still here
+         * the tcpip_thread could not be reached, and freeing it now could
+         * crash that thread. Leak it rather than risk that. */
+        ESP_LOGE(TAG, "WireGuard netif still attached after stop; leaking it");
+        ml->wg_netif = NULL;
+    }
+
+    ml_drain_queues(ml);
+
+    /* Peer table: wg_peer_index values refer to the WireGuard device that
+     * wg_mgr just freed, and wg_mgr only overwrites the table on the next
+     * start when the NVS cache is non-empty. */
+    memset(ml->peers, 0, sizeof(ml->peers));
+    ml->peer_count = 0;
+    /* Back to the persisted VPN IP (0 if none) rather than 0: the next
+     * registration may omit Node.Addresses again (see issue #72). */
+    ml->vpn_ip = load_vpn_ip_nvs();
+    ml->derp.connected = false;
+    ml->disco_local_port = 0;
+    ml->stun_public_ip = 0;
+    ml->stun_public_port = 0;
+    memset(ml->stun_public_ip6, 0, sizeof(ml->stun_public_ip6));
+    ml->stun_public_port6 = 0;
+    ml->stun_has_ipv6 = false;
+    ml->stun_secondary_port = 0;
+    ml->stun_nat_checked = false;
+    ml->nat_mapping_varies = false;
+
+    if (ml->events) xEventGroupClearBits(ml->events, ML_EVT_ALL_BITS);
+}
+
+/* Free the context. Precondition: no task is running. */
 static void ml_release(microlink_t *ml) {
-    /* Deinitialize HTTP config server */
     if (ml->config_httpd) {
         ml_config_httpd_deinit(ml->config_httpd);
         ml->config_httpd = NULL;
     }
 
-    /* Sockets microlink_stop() had to leave open because a worker was still
-     * inside select()/recv() on them, plus the per-task sockets if their
-     * owner exited without getting to its own cleanup. */
-#ifdef CONFIG_ML_ZERO_COPY_WG
-    ml_zerocopy_deinit(ml);
-#endif
-    if (ml->disco_sock4 >= 0)  { ml_close_sock(ml->disco_sock4);  ml->disco_sock4 = -1; }
-    if (ml->stun_sock >= 0)    { ml_close_sock(ml->stun_sock);    ml->stun_sock = -1; }
-    if (ml->stun_sock6 >= 0)   { ml_close_sock(ml->stun_sock6);   ml->stun_sock6 = -1; }
-    if (ml->coord_sock >= 0)   { ml_close_sock(ml->coord_sock);   ml->coord_sock = -1; }
-    if (ml->derp.sockfd >= 0)  { ml_close_sock(ml->derp.sockfd);  ml->derp.sockfd = -1; }
+    ml_release_run_resources(ml);
 
-    if (ml->derp_tx_queue)    { vQueueDelete(ml->derp_tx_queue);    ml->derp_tx_queue    = NULL; }
-    if (ml->disco_rx_queue)   { vQueueDelete(ml->disco_rx_queue);   ml->disco_rx_queue   = NULL; }
-    if (ml->wg_rx_queue)      { vQueueDelete(ml->wg_rx_queue);      ml->wg_rx_queue      = NULL; }
-    if (ml->stun_rx_queue)    { vQueueDelete(ml->stun_rx_queue);    ml->stun_rx_queue    = NULL; }
-    if (ml->coord_cmd_queue)  { vQueueDelete(ml->coord_cmd_queue);  ml->coord_cmd_queue  = NULL; }
-    if (ml->peer_update_queue){ vQueueDelete(ml->peer_update_queue);ml->peer_update_queue= NULL; }
-
-    if (ml->events)           { vEventGroupDelete(ml->events);      ml->events           = NULL; }
+    if (ml->derp_tx_queue)     { vQueueDelete(ml->derp_tx_queue);     ml->derp_tx_queue = NULL; }
+    if (ml->disco_rx_queue)    { vQueueDelete(ml->disco_rx_queue);    ml->disco_rx_queue = NULL; }
+    if (ml->wg_rx_queue)       { vQueueDelete(ml->wg_rx_queue);       ml->wg_rx_queue = NULL; }
+    if (ml->stun_rx_queue)     { vQueueDelete(ml->stun_rx_queue);     ml->stun_rx_queue = NULL; }
+    if (ml->coord_cmd_queue)   { vQueueDelete(ml->coord_cmd_queue);   ml->coord_cmd_queue = NULL; }
+    if (ml->peer_update_queue) { vQueueDelete(ml->peer_update_queue); ml->peer_update_queue = NULL; }
+    if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
+    if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
+    if (ml->events)            { vEventGroupDelete(ml->events);       ml->events = NULL; }
 
     /* Clear keys from memory */
     memset(ml->machine_private_key, 0, 32);
@@ -349,7 +408,59 @@ static void ml_release(microlink_t *ml) {
     memset(ml->disco_private_key, 0, 32);
 
     free(ml);
+
+    bool last;
+    portENTER_CRITICAL(&s_orphan_mux);
+    last = (--s_live_contexts <= 0);
+    if (s_live_contexts < 0) s_live_contexts = 0;
+    portEXIT_CRITICAL(&s_orphan_mux);
+    if (last) {
+        ml_peer_nvs_deinit();
+        ml_wg_ts_nvs_deinit();
+    }
+
     ESP_LOGI(TAG, "Destroyed");
+}
+
+static void ml_orphan_park(microlink_t *ml) {
+    int slot = -1;
+    portENTER_CRITICAL(&s_orphan_mux);
+    for (int i = 0; i < ML_MAX_ORPHANS; i++) {
+        if (!s_orphans[i]) { s_orphans[i] = ml; slot = i; break; }
+    }
+    portEXIT_CRITICAL(&s_orphan_mux);
+
+    if (slot < 0) {
+        /* Several teardowns in a row left tasks behind. A permanent leak is
+         * still better than a use-after-free. */
+        ESP_LOGE(TAG, "Orphan table full; context %p leaked", ml);
+    } else {
+        ESP_LOGW(TAG, "Context %p parked until its tasks exit (slot %d)", ml, slot);
+    }
+}
+
+static void ml_reap_orphans(void) {
+    for (int i = 0; i < ML_MAX_ORPHANS; i++) {
+        microlink_t *ripe = NULL;
+        portENTER_CRITICAL(&s_orphan_mux);
+        if (s_orphans[i] && ml_tasks_alive(s_orphans[i]) == 0) {
+            ripe = s_orphans[i];
+            s_orphans[i] = NULL;
+        }
+        portEXIT_CRITICAL(&s_orphan_mux);
+        if (ripe) {
+            ESP_LOGW(TAG, "Freeing parked context %p (its tasks have exited)", ripe);
+            ml_release(ripe);
+        }
+    }
+}
+
+/* True when called from one of this context's own worker tasks (e.g. from a
+ * state callback). Such a caller can never see itself exit. */
+static bool ml_called_from_worker(const microlink_t *ml) {
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    return self == ml->net_io_task || self == ml->derp_tx_task ||
+           self == ml->coord_task || self == ml->wg_mgr_task;
 }
 
 /* ============================================================================
@@ -357,14 +468,25 @@ static void ml_release(microlink_t *ml) {
  * ========================================================================== */
 
 microlink_t *microlink_init(const microlink_config_t *config) {
-    if (!config || !config->auth_key) {
-        ESP_LOGE(TAG, "Invalid config: auth_key required");
+    /* auth_key may be NULL or "": the device then registers without one
+     * and the control plane asks for an interactive login
+     * (ML_STATE_NEEDS_LOGIN, microlink_get_auth_url()). */
+    if (!config) {
+        ESP_LOGE(TAG, "Invalid config");
         return NULL;
     }
 
-    /* Reclaim any earlier context whose workers have drained since the last
-     * teardown, before allocating another one. */
-    microlink_reap_orphans();
+    /* Free any earlier context whose tasks have exited since its destroy */
+    ml_reap_orphans();
+
+    /* Tailnet packet filter (ACLs), see ml_filter.h */
+#if defined(CONFIG_ML_PACKET_FILTER_ENFORCE)
+    ml_filter_init(ML_FILTER_MODE_ENFORCE);
+#elif defined(CONFIG_ML_PACKET_FILTER_LOG)
+    ml_filter_init(ML_FILTER_MODE_LOG);
+#else
+    ml_filter_init(ML_FILTER_MODE_OFF);
+#endif
 
     /* Route cJSON to PSRAM */
     cJSON_Hooks hooks = {
@@ -385,6 +507,71 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     if (ml->config.max_peers == 0) ml->config.max_peers = ML_MAX_PEERS;
     if (ml->config.max_peers > ML_MAX_PEERS) ml->config.max_peers = ML_MAX_PEERS;
     ml->config.enable_derp = true;  /* Always need DERP for relay */
+#ifdef CONFIG_ML_CTRL_STREAMING_MAP_FETCH
+    ml->config.streaming_map_fetch = true;
+#endif
+
+    /* Custom control plane from config struct (NVS override below still wins).
+     * It is used as a DNS name (an AT command over the cellular bridge), in
+     * HTTP Host headers and as the TLS server name, so it must be a plain
+     * host name; reject rather than truncate or pass anything else through. */
+    if (config->ctrl_host && config->ctrl_host[0]) {
+        if (!ml_at_param_valid(ML_AT_PARAM_HOSTNAME, config->ctrl_host,
+                               sizeof(ml->ctrl_host) - 1)) {
+            ESP_LOGE(TAG, "Invalid ctrl_host: must be a host name of letters, "
+                     "digits, '-' and '.' (max %u)", (unsigned)(sizeof(ml->ctrl_host) - 1));
+            free(ml);
+            return NULL;
+        }
+        strncpy(ml->ctrl_host, config->ctrl_host, sizeof(ml->ctrl_host) - 1);
+        ESP_LOGI(TAG, "Control plane from config: %s", ml->ctrl_host);
+    }
+    if (config->ctrl_noise_pubkey) {
+        memcpy(ml->ctrl_noise_pubkey, config->ctrl_noise_pubkey, 32);
+        ml->ctrl_noise_pubkey_set = true;
+    }
+
+    /* Advertised subnet routes / exit node */
+    const char *routes = config->advertise_routes;
+#ifdef CONFIG_ML_ADVERTISE_ROUTES
+    if (!routes) routes = CONFIG_ML_ADVERTISE_ROUTES;
+#endif
+    int nroutes = ml_routes_parse(routes, ml->routes, ML_MAX_ROUTES);
+    int nroutes6 = ml_routes_parse6(routes, ml->routes6, ML_MAX_ROUTES);
+    if (nroutes < 0 || nroutes6 < 0) {
+        ESP_LOGE(TAG, "Invalid advertise_routes \"%s\": expected up to %d IPv4 and %d IPv6 "
+                 "prefixes such as 192.168.1.0/24 or fd12:3456::/64", routes, ML_MAX_ROUTES, ML_MAX_ROUTES);
+        free(ml);
+        return NULL;
+    }
+#ifndef CONFIG_ML_ROUTER_IPV6
+    if (nroutes6 > 0) {
+        ESP_LOGE(TAG, "IPv6 routes in advertise_routes need CONFIG_ML_ROUTER_IPV6");
+        free(ml);
+        return NULL;
+    }
+#endif
+#ifndef CONFIG_ML_SUBNET_ROUTER
+    if (nroutes > 0 || nroutes6 > 0) {
+        ESP_LOGE(TAG, "advertise_routes is set but CONFIG_ML_SUBNET_ROUTER is off "
+                 "(the device could not forward the traffic)");
+        free(ml);
+        return NULL;
+    }
+#endif
+    ml->route_count = (uint8_t)nroutes;
+    ml->route6_count = (uint8_t)nroutes6;
+    for (int i = 0; i < nroutes; i++) {
+        char cidr[20];
+        ml_routes_format(&ml->routes[i], cidr, sizeof(cidr));
+        ESP_LOGI(TAG, "Advertising route %s%s", cidr,
+                 ml->routes[i].len == 0 ? " (exit node)" : "");
+    }
+    for (int i = 0; i < nroutes6; i++) {
+        char cidr[48];
+        ml_routes6_format(&ml->routes6[i], cidr, sizeof(cidr));
+        ESP_LOGI(TAG, "Advertising route %s", cidr);
+    }
 
     ml->state = ML_STATE_IDLE;
     ml->coord_sock = -1;
@@ -393,7 +580,8 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
-    ml->h2_rx_window_size = ML_H2_BUFFER_SIZE;
+    ml->derp_wake_fd = -1;   /* created by the DERP task (eventfd); before any
+                              * error path, so ml_release() never closes fd 0 */
 
     /* Resolve timing (0 = use defaults from #defines) */
     ml->t_disco_heartbeat_ms = ml->config.disco_heartbeat_ms ? ml->config.disco_heartbeat_ms : ML_DISCO_HEARTBEAT_MS;
@@ -414,8 +602,14 @@ microlink_t *microlink_init(const microlink_config_t *config) {
         return NULL;
     }
 
+    /* From here on, failures go through ml_release(), which undoes this. */
+    portENTER_CRITICAL(&s_orphan_mux);
+    s_live_contexts++;
+    portEXIT_CRITICAL(&s_orphan_mux);
+
     /* Initialize peer NVS cache */
     ml_peer_nvs_init();
+    ml_wg_ts_nvs_init(ml);
 
     /* Initialize HTTP config server (loads NVS peer allowlist + settings) */
     ml->config_httpd = ml_config_httpd_init();
@@ -484,7 +678,7 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->events = xEventGroupCreate();
     if (!ml->events) {
         ESP_LOGE(TAG, "Failed to create event group");
-        free(ml);
+        ml_release(ml);
         return NULL;
     }
 
@@ -495,11 +689,13 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_rx_queue = xQueueCreate(ML_STUN_RX_QUEUE_DEPTH, sizeof(ml_rx_packet_t));
     ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
     ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
+    ml->wg_wake = xSemaphoreCreateBinary();
 
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
-        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue) {
+        !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
+        !ml->wg_wake) {
         ESP_LOGE(TAG, "Failed to create queues");
-        microlink_destroy(ml);
+        ml_release(ml);
         return NULL;
     }
 
@@ -509,24 +705,30 @@ microlink_t *microlink_init(const microlink_config_t *config) {
 
 esp_err_t microlink_start(microlink_t *ml) {
     if (!ml) return ESP_ERR_INVALID_ARG;
-    if (ml->state != ML_STATE_IDLE) {
+    uint32_t stragglers = ml_tasks_alive(ml);
+    if (stragglers) {
+        /* A second generation of tasks would share the liveness bits with
+         * the first, and the first to exit would clear the other's bit. */
+        char names[40];
+        ml_describe_tasks(stragglers, names, sizeof(names));
+        ESP_LOGE(TAG, "Cannot start: tasks from the previous run still running:%s "
+                      "(call microlink_stop() again)", names);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (ml->started) {
         ESP_LOGW(TAG, "Already started (state=%d)", ml->state);
         return ESP_ERR_INVALID_STATE;
     }
-    /* Restarting a context whose previous workers are still draining would
-     * give two generations of tasks the same liveness bits, and the first one
-     * to exit would clear the bit the other is still relying on. Make the
-     * caller build a fresh context instead. */
-    uint32_t stragglers = ml_tasks_running(ml);
-    if (stragglers) {
-        char names[48];
-        ml_describe_tasks(stragglers, names, sizeof(names));
-        ESP_LOGE(TAG, "Refusing to start: previous workers still running:%s", names);
-        return ESP_ERR_INVALID_STATE;
-    }
 
+    /* Start from a clean event group: a SHUTDOWN_REQUEST left over from the
+     * previous stop would make every new task exit at once, and stale
+     * COORD_REGISTERED/WG_READY/DERP_* bits would skip startup steps. */
+    xEventGroupClearBits(ml->events, ML_EVT_ALL_BITS);
+    ml->started = true;
+
+    /* First boot of an OTA-updated firmware: arm its rollback timer */
+    ml_ota_check_pending();
     ml->state = ML_STATE_WIFI_WAIT;
-    xEventGroupClearBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
 
     /* Set WiFi TX power if configured */
     if (ml->config.wifi_tx_power_dbm > 0) {
@@ -589,37 +791,40 @@ skip_bsd_socket:
     ;
 #endif
 
-    /* Create tasks. If any create fails (most commonly OOM in internal RAM
-     * when overall heap is low), we MUST clean up any tasks that already
-     * came up before returning — otherwise they become orphans accessing
-     * state that microlink_destroy() will later free. Each bit goes up
-     * BEFORE its xTaskCreate: from the instant the task exists it may be
-     * holding the context, and only it may clear the bit again. On a create
-     * failure we take the bit back down here — nobody else can, because no
-     * task was born to do it. */
-    BaseType_t ret;
-    const char *failed_task = NULL;
-    uint32_t failed_bit = 0;
+    /* Create tasks. Each liveness bit goes up before its create: from the
+     * moment the task exists it may hold the context, and only the task may
+     * clear the bit again. If a create fails, no task exists to clear that
+     * bit, so it is cleared here and the tasks already running are joined
+     * by microlink_stop(). */
+    static const struct {
+        TaskFunction_t fn;
+        const char *name;
+        uint32_t stack;
+        UBaseType_t prio;
+        BaseType_t core;
+        uint32_t bit;
+    } tasks[] = {
+        { ml_net_io_task,  "ml_net_io",  ML_TASK_NET_IO_STACK,  ML_TASK_NET_IO_PRIO,  ML_TASK_NET_IO_CORE,  ML_TASK_BIT_NET_IO },
+        { ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK, ML_TASK_DERP_TX_PRIO, ML_TASK_DERP_TX_CORE, ML_TASK_BIT_DERP_TX },
+        { ml_coord_task,   "ml_coord",   ML_TASK_COORD_STACK,   ML_TASK_COORD_PRIO,   ML_TASK_COORD_CORE,   ML_TASK_BIT_COORD },
+        { ml_wg_mgr_task,  "ml_wg_mgr",  ML_TASK_WG_MGR_STACK,  ML_TASK_WG_MGR_PRIO,  ML_TASK_WG_MGR_CORE,  ML_TASK_BIT_WG_MGR },
+    };
+    TaskHandle_t *handles[] = { &ml->net_io_task, &ml->derp_tx_task, &ml->coord_task, &ml->wg_mgr_task };
 
-    __atomic_fetch_or(&ml->tasks_running, ML_TASK_BIT_NET_IO, __ATOMIC_RELEASE);
-    ret = xTaskCreatePinnedToCore(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
-                                   ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
-    if (ret != pdPASS) { failed_task = "ml_net_io";  failed_bit = ML_TASK_BIT_NET_IO;  goto fail_start; }
-
-    __atomic_fetch_or(&ml->tasks_running, ML_TASK_BIT_DERP_TX, __ATOMIC_RELEASE);
-    ret = xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
-    if (ret != pdPASS) { failed_task = "ml_derp_tx"; failed_bit = ML_TASK_BIT_DERP_TX; goto fail_start; }
-
-    __atomic_fetch_or(&ml->tasks_running, ML_TASK_BIT_COORD, __ATOMIC_RELEASE);
-    ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
-                                   ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
-    if (ret != pdPASS) { failed_task = "ml_coord";   failed_bit = ML_TASK_BIT_COORD;   goto fail_start; }
-
-    __atomic_fetch_or(&ml->tasks_running, ML_TASK_BIT_WG_MGR, __ATOMIC_RELEASE);
-    ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr", ML_TASK_WG_MGR_STACK,
-                                   ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
-    if (ret != pdPASS) { failed_task = "ml_wg_mgr";  failed_bit = ML_TASK_BIT_WG_MGR;  goto fail_start; }
+    for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++) {
+        __atomic_fetch_or(&ml->tasks_alive, tasks[i].bit, __ATOMIC_RELEASE);
+        if (xTaskCreatePinnedToCore(tasks[i].fn, tasks[i].name, tasks[i].stack, ml,
+                                    tasks[i].prio, handles[i], tasks[i].core) != pdPASS) {
+            __atomic_fetch_and(&ml->tasks_alive, ~tasks[i].bit, __ATOMIC_RELEASE);
+            *handles[i] = NULL;
+            ESP_LOGE(TAG, "Failed to create %s task (free internal=%u psram=%u); rolling back",
+                     tasks[i].name,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            microlink_stop(ml);
+            return ESP_FAIL;
+        }
+    }
 
     /* WiFi is expected to be connected before microlink_start() is called.
      * Signal the event so coord/wg_mgr tasks proceed immediately. */
@@ -643,27 +848,6 @@ skip_bsd_socket:
 
     ESP_LOGI(TAG, "All tasks started");
     return ESP_OK;
-
-fail_start:
-    /* A task creation failed. The tasks we DID manage to create are now
-     * running and would otherwise orphan-access state on the next destroy.
-     * Signal shutdown and let microlink_stop() join them before returning to
-     * the caller, so the partial-init goes back to a clean ML_STATE_IDLE that
-     * the caller can microlink_destroy() safely.
-     *
-     * Diagnostic dump tells you which task fell over and how starved heap
-     * was at the moment of failure — usually internal RAM exhaustion. */
-    __atomic_fetch_and(&ml->tasks_running, ~failed_bit, __ATOMIC_RELEASE);
-    ESP_LOGE(TAG, "Failed to create %s task (free internal=%u psram=%u); "
-                  "rolling back partial init",
-             failed_task,
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    /* microlink_stop() sets the shutdown bit and joins whatever came up. If
-     * one of them is wedged it stays in the liveness mask and destroy will
-     * defer the free rather than pull the context out from under it. */
-    microlink_stop(ml);
-    return ESP_FAIL;
 }
 
 esp_err_t microlink_rebind(microlink_t *ml) {
@@ -758,83 +942,108 @@ rebind_wg_update:
 
 esp_err_t microlink_stop(microlink_t *ml) {
     if (!ml) return ESP_ERR_INVALID_ARG;
+    if (!ml->events) return ESP_ERR_INVALID_STATE;
+    if (!ml->started && ml_tasks_alive(ml) == 0) return ESP_OK;  /* already stopped */
+    if (ml_called_from_worker(ml)) {
+        ESP_LOGE(TAG, "microlink_stop() called from a MicroLink task (callback?); "
+                      "call it from an application task");
+        return ESP_ERR_INVALID_STATE;
+    }
 
+    int64_t t_start = esp_timer_get_time();
     ESP_LOGI(TAG, "Stopping...");
-    if (ml->events) {
-        xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
-    }
+    xEventGroupSetBits(ml->events, ML_EVT_SHUTDOWN_REQUEST);
 
-    /* Join the workers for real. Each one clears its ML_TASK_BIT_* as its
-     * last act, so a zero mask proves none of them can reach this context
-     * again — see the teardown contract above. Tasks self-delete, so we
-     * never call vTaskDelete() on them from here. */
-    uint32_t alive = ml_join_tasks(ml, ML_STOP_JOIN_TIMEOUT_MS);
-    char names[48];
-    ml_describe_tasks(alive, names, sizeof(names));
-
-    if (alive) {
-        ESP_LOGE(TAG, "Join timed out after %d ms; still running:%s (mask 0x%02x). "
-                      "Context will be held until they exit.",
-                 ML_STOP_JOIN_TIMEOUT_MS, names, (unsigned)alive);
-    }
-
-    /* A handle is only meaningful while its task exists; clear the ones we
-     * have proof are gone and keep the rest for diagnostics. */
-    if (!(alive & ML_TASK_BIT_NET_IO))  ml->net_io_task  = NULL;
-    if (!(alive & ML_TASK_BIT_DERP_TX)) ml->derp_tx_task = NULL;
-    if (!(alive & ML_TASK_BIT_COORD))   ml->coord_task   = NULL;
-    if (!(alive & ML_TASK_BIT_WG_MGR))  ml->wg_mgr_task  = NULL;
-
-    /* Stop HTTP config server */
+    /* The config UI's handlers call into ml; stop serving them first. */
+    ML_HEAP_TRACE("stop: begin");
     if (ml->config_httpd) {
         ml_config_httpd_stop(ml->config_httpd);
+        ML_HEAP_TRACE("stop: config UI detached");
     }
 
-    /* The DISCO/STUN sockets are the ones net_io holds in select(); closing
-     * a descriptor out from under a live select() is the lwIP deadlock that
-     * microlink_rebind() goes out of its way to avoid, so only close them
-     * once net_io is provably gone. Freeing them promptly matters — the next
-     * instance wants to bind port 51820 again. If net_io is the straggler,
-     * ml_release() closes them at reap time instead. */
-    if (!(alive & ML_TASK_BIT_NET_IO)) {
-#ifdef CONFIG_ML_ZERO_COPY_WG
-        ml_zerocopy_deinit(ml);
-#endif
-        if (ml->disco_sock4 >= 0) { ml_close_sock(ml->disco_sock4); ml->disco_sock4 = -1; }
-        if (ml->stun_sock >= 0)   { ml_close_sock(ml->stun_sock);   ml->stun_sock = -1; }
-        if (ml->stun_sock6 >= 0)  { ml_close_sock(ml->stun_sock6);  ml->stun_sock6 = -1; }
+    /* coord's reconnect backoff blocks on its command queue for up to 30 s;
+     * a command wakes it, and the loop then sees the shutdown bit. */
+    ml_coord_cmd_t wake = ML_CMD_DISCONNECT;
+    xQueueSendToFront(ml->coord_cmd_queue, &wake, 0);
+
+    /* Tasks never call vTaskDelete() on each other; each one exits by itself
+     * through ml_task_exit(). Give them a moment to notice the shutdown bit,
+     * then shut down the sockets the network tasks may be blocked reading
+     * (coord's MapResponse read waits up to 60 s, DERP TLS reads up to 10 s). */
+    uint32_t alive = ml_join_tasks(ml, ML_STOP_GRACE_MS);
+    uint32_t waited = ML_STOP_GRACE_MS;
+    int coord_fd_done = -1, derp_fd_done = -1;
+    while (alive && waited < CONFIG_ML_STOP_TIMEOUT_MS) {
+        /* A task that was between connections (DNS, TCP connect) may open a
+         * new socket after the first pass; shut that one down too. Each
+         * descriptor is shut down once. */
+        int fd = ml->coord_sock;
+        if ((alive & ML_TASK_BIT_COORD) && fd >= 0 && fd != coord_fd_done) {
+            ml_unblock_socket(fd);
+            coord_fd_done = fd;
+        }
+        fd = ml->derp.sockfd;
+        if ((alive & ML_TASK_BIT_DERP_TX) && fd >= 0 && fd != derp_fd_done) {
+            ml_unblock_socket(fd);
+            derp_fd_done = fd;
+        }
+        uint32_t slice = CONFIG_ML_STOP_TIMEOUT_MS - waited;
+        if (slice > 2000) slice = 2000;
+        alive = ml_join_tasks(ml, slice);
+        waited += slice;
     }
 
+    int join_ms = (int)((esp_timer_get_time() - t_start) / 1000);
+    ML_HEAP_TRACE("stop: tasks joined");
     ml->state = ML_STATE_IDLE;
-    ESP_LOGI(TAG, "Stopped%s", alive ? " (workers still draining)" : "");
-    return alive ? ESP_ERR_TIMEOUT : ESP_OK;
+
+    if (alive) {
+        /* Releasing anything now would pull it out from under a live task.
+         * Keep everything; another microlink_stop() resumes the wait, and
+         * microlink_destroy() parks the context instead of freeing it. */
+        char names[40];
+        ml_describe_tasks(alive, names, sizeof(names));
+        ESP_LOGE(TAG, "Stop timed out after %d ms; still running:%s", join_ms, names);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    ml_release_run_resources(ml);
+    ML_HEAP_TRACE("stop: run resources freed");
+    ml->started = false;
+    ml->state = ML_STATE_IDLE;
+    ESP_LOGI(TAG, "Stopped (all tasks exited in %d ms)", join_ms);
+    return ESP_OK;
 }
 
 void microlink_destroy(microlink_t *ml) {
     if (!ml) return;
 
+    if (ml_called_from_worker(ml)) {
+        /* Cannot join ourselves; freeing would be a use-after-free. */
+        ESP_LOGE(TAG, "microlink_destroy() called from a MicroLink task; ignored");
+        return;
+    }
+
     microlink_stop(ml);
+    ml_filter_reset();
 
-    /* Opportunistic: release anything parked by an earlier teardown that has
-     * drained in the meantime. */
-    microlink_reap_orphans();
+    /* Free anything parked by an earlier teardown that has drained since. */
+    ml_reap_orphans();
 
-    uint32_t alive = ml_tasks_running(ml);
+    uint32_t alive = ml_tasks_alive(ml);
     if (alive) {
-        /* Freeing now is precisely the bug this contract exists to prevent:
-         * the straggler wakes up from its socket call and dereferences ml,
-         * ml->events or the DERP TX queue. Park the context instead. */
-        char names[48];
+        char names[40];
         ml_describe_tasks(alive, names, sizeof(names));
-        ESP_LOGE(TAG, "Deferring free:%s still running (mask 0x%02x)", names, (unsigned)alive);
+        ESP_LOGE(TAG, "Deferring free:%s still running", names);
         ml_orphan_park(ml);
         return;
     }
 
-    /* Peer NVS is a process-wide handle, not per-instance — only close it on
-     * the path where this instance really is the last one standing. */
-    ml_peer_nvs_deinit();
     ml_release(ml);
+}
+
+void microlink_reap_orphans(void) {
+    ml_reap_orphans();
 }
 
 /* ============================================================================
@@ -847,6 +1056,25 @@ microlink_state_t microlink_get_state(const microlink_t *ml) {
 
 bool microlink_is_connected(const microlink_t *ml) {
     return ml && ml->state == ML_STATE_CONNECTED;
+}
+
+static bool lan_netif_up(esp_netif_t *netif, void *arg) {
+    (void)arg;
+    if (esp_netif_get_flags(netif) & ESP_NETIF_FLAG_IS_PPP) return false;
+    const char *key = esp_netif_get_ifkey(netif);
+    if (!key || (strncmp(key, "WIFI_STA", 8) != 0 && strncmp(key, "ETH", 3) != 0)) return false;
+    esp_netif_ip_info_t info;
+    return esp_netif_is_netif_up(netif) &&
+           esp_netif_get_ip_info(netif, &info) == ESP_OK && info.ip.addr != 0;
+}
+
+bool ml_lan_ipv4(uint32_t *ip_out) {
+    esp_netif_t *netif = esp_netif_get_default_netif();
+    if (!netif || !lan_netif_up(netif, NULL)) netif = esp_netif_find_if(lan_netif_up, NULL);
+    esp_netif_ip_info_t info;
+    if (!netif || esp_netif_get_ip_info(netif, &info) != ESP_OK || info.ip.addr == 0) return false;
+    *ip_out = ntohl(info.ip.addr);
+    return true;
 }
 
 uint32_t microlink_get_vpn_ip(const microlink_t *ml) {
@@ -871,6 +1099,7 @@ esp_err_t microlink_set_exit_node(microlink_t *ml, uint32_t peer_vpn_ip) {
         free(update);
         return ESP_ERR_TIMEOUT;
     }
+    ml_wg_mgr_wake(ml);
 
     return ESP_OK;
 }
@@ -887,7 +1116,7 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
     info->vpn_ip = p->vpn_ip;
     strncpy(info->hostname, p->hostname, sizeof(info->hostname) - 1);
     memcpy(info->public_key, p->public_key, 32);
-    info->online = p->active;
+    info->online = p->online;
     info->direct_path = p->has_direct_path;
     return ESP_OK;
 }
@@ -898,18 +1127,12 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
 
 esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
                           const uint8_t *data, size_t len) {
-    if (!ml || !data || len == 0 || len > 1400) return ESP_ERR_INVALID_ARG;
-    if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
-
-    /* Find peer by VPN IP */
-    for (int i = 0; i < ml->peer_count; i++) {
-        if (ml->peers[i].vpn_ip == dest_vpn_ip && ml->peers[i].active) {
-            /* TODO: Route through WireGuard tunnel */
-            /* For now, queue via DERP as fallback */
-            return ml_derp_queue_send(ml, ml->peers[i].public_key, data, len);
-        }
-    }
-    return ESP_ERR_NOT_FOUND;
+    /* This used to put the raw payload into a DERP SendPacket - NOT through
+     * WireGuard - so the relay operator could read it and the peer discarded
+     * it. Refuse instead of silently leaking data; use microlink_udp_* or
+     * microlink_tcp_*, which go through the encrypted tunnel. */
+    (void)ml; (void)dest_vpn_ip; (void)data; (void)len;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
 /* ============================================================================
