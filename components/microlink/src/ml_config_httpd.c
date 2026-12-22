@@ -1636,7 +1636,9 @@ static esp_err_t config_server_start_once(void) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 6144;
-    config.max_uri_handlers = 16;
+    /* 14 component routes + 21 from examples/pc_control (pc_api_start
+     * registers /pc and the /api/v1 endpoints on this same server). */
+    config.max_uri_handlers = 40;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     httpd_handle_t h = NULL;
